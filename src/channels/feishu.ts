@@ -8,10 +8,19 @@
  *   "@name" string inside text.
  */
 import type { Channel, Env, NotifyMessage, MentionEntry } from "../types";
+import {
+  deleteThreadAnchor,
+  getThreadAnchor,
+  upsertThreadAnchor,
+  type ThreadAnchorRow,
+} from "../db";
 
-const TOKEN_URL =
-  "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal";
-const MESSAGE_URL = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id";
+const API_BASE = "https://open.feishu.cn/open-apis";
+const TOKEN_URL = `${API_BASE}/auth/v3/tenant_access_token/internal`;
+const MESSAGE_URL = `${API_BASE}/im/v1/messages?receive_id_type=chat_id`;
+const replyUrl = (rootMessageId: string): string =>
+  `${API_BASE}/im/v1/messages/${encodeURIComponent(rootMessageId)}/reply`;
+const FEISHU_THREAD_CHANNEL = "feishu";
 const DEFAULT_TOKEN_TTL_SECONDS = 7200;
 const REFRESH_SKEW_MS = 60_000;
 
@@ -79,6 +88,28 @@ export function buildFeishuPost(message: NotifyMessage): FeishuPostBody {
   return { title: message.title, content };
 }
 
+/** POST JSON to a Feishu API endpoint and return the parsed response; throws on error. */
+async function postFeishuJson(url: string, token: string, body: unknown): Promise<any> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+  });
+  let data: any;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`feishu send failed: HTTP ${res.status} (non-JSON response)`);
+  }
+  if (!res.ok || data.code !== 0) {
+    throw new Error(`feishu send error: HTTP ${res.status} code=${data.code ?? "?"} msg=${data.msg ?? "?"}`);
+  }
+  return data;
+}
+
 export function feishuChannel(env: Env): Channel {
   return {
     type: "feishu",
@@ -90,27 +121,70 @@ export function feishuChannel(env: Env): Channel {
       }
       const token = await getTenantToken(appId, appSecret);
       const post = buildFeishuPost(message);
-      const body = {
+      const content = JSON.stringify({ zh_cn: post, en_us: post });
+      const threadKey = typeof message.repo === "string" ? message.repo.trim() : "";
+      const db = env.DB;
+
+      let anchor: ThreadAnchorRow | null = null;
+      if (threadKey) {
+        try {
+          anchor = await getThreadAnchor(db, FEISHU_THREAD_CHANNEL, target, threadKey);
+        } catch (err) {
+          console.error("notify-router: feishu thread anchor lookup failed", {
+            target,
+            threadKey,
+            error: String(err),
+          });
+        }
+      }
+
+      if (anchor) {
+        try {
+          await postFeishuJson(replyUrl(anchor.root_message_id), token, {
+            msg_type: "post",
+            content,
+            reply_in_thread: true,
+          });
+          return;
+        } catch (err) {
+          console.error("notify-router: feishu thread reply failed, falling back to new root", {
+            target,
+            threadKey,
+            rootMessageId: anchor.root_message_id,
+            error: String(err),
+          });
+          try {
+            await deleteThreadAnchor(db, FEISHU_THREAD_CHANNEL, target, threadKey);
+          } catch (deleteErr) {
+            console.error("notify-router: feishu thread anchor delete failed", {
+              target,
+              threadKey,
+              error: String(deleteErr),
+            });
+          }
+          // Fall through once: send a new root message below.
+        }
+      }
+
+      const data = await postFeishuJson(MESSAGE_URL, token, {
         receive_id: target,
         msg_type: "post",
-        content: JSON.stringify({ zh_cn: post, en_us: post }),
-      };
-      const res = await fetch(MESSAGE_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(body),
+        content,
       });
-      let data: any;
-      try {
-        data = await res.json();
-      } catch {
-        throw new Error(`feishu send failed: HTTP ${res.status} (non-JSON response)`);
-      }
-      if (!res.ok || data.code !== 0) {
-        throw new Error(`feishu send error: HTTP ${res.status} code=${data.code ?? "?"} msg=${data.msg ?? "?"}`);
+      const rootMessageId =
+        typeof data?.data?.message_id === "string" ? (data.data.message_id as string) : "";
+      if (threadKey && rootMessageId) {
+        try {
+          await upsertThreadAnchor(db, FEISHU_THREAD_CHANNEL, target, threadKey, rootMessageId);
+        } catch (err) {
+          // Never fail a successful send over anchor bookkeeping: the outbox would retry and duplicate.
+          console.error("notify-router: feishu thread anchor save failed", {
+            target,
+            threadKey,
+            rootMessageId,
+            error: String(err),
+          });
+        }
       }
     },
   };

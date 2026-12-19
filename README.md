@@ -79,7 +79,7 @@ npm install
 # 1. Create the D1 database and paste the printed database_id into wrangler.toml
 npx wrangler d1 create notify-router
 
-# 2. Apply the schema (deliveries + outbox)
+# 2. Apply the schema (deliveries + outbox + thread_anchors)
 npx wrangler d1 migrations apply notify-router --remote
 
 # 3. Secrets
@@ -137,7 +137,7 @@ npx wrangler dev
 
 | Name | Kind | Required | Default | Purpose |
 | --- | --- | --- | --- | --- |
-| `DB` | D1 binding | yes | — | Durable state (`deliveries`, `outbox`) |
+| `DB` | D1 binding | yes | — | Durable state (`deliveries`, `outbox`, `thread_anchors`) |
 | `GITHUB_WEBHOOK_SECRET` | secret | yes | — | HMAC secret for `X-Hub-Signature-256` |
 | `ROUTES_JSON` | secret | yes | — | Routing rules + mention mapping (JSON string) |
 | `FEISHU_APP_ID` | secret | for Feishu | — | Feishu self-built app id |
@@ -247,6 +247,32 @@ Feishu specifics:
   `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id` so
   mentions are structured `at` elements rendered as real pings, not text.
 
+### Feishu topic threading
+
+Feishu notifications are anchored per **chat × repository** so one repository
+does not open a new topic for every event:
+
+- The first message for a `(chat_id, repo)` is posted as a normal new message
+  (`POST /im/v1/messages`); its `data.message_id` is stored in
+  `thread_anchors` (`channel = "feishu"`, `target = chat_id`,
+  `thread_key = repo`).
+- Later messages for the same `(chat_id, repo)` are posted as replies under
+  that root: `POST /open-apis/im/v1/messages/{root_message_id}/reply` with
+  `{ "msg_type": "post", "content": …, "reply_in_thread": true }` (same
+  `zh_cn` + `en_us` `post` payload). In a **topic chat** the reply lands in
+  the root's topic, so the group shows one topic per repository; in a
+  **normal group** the same call appears as a threaded reply under the root.
+- If the reply fails because the root is gone (recalled/deleted), the anchor
+  is deleted, one new root message is sent, and the new `message_id` becomes
+  the anchor (single fallback; if that send also fails the error propagates so
+  the outbox retries).
+- Messages with an empty `repo` are never anchored and always send a new
+  message. Immediate sends and `scheduled()` outbox retries use the same
+  logic; no extra configuration fields are needed.
+- Anchor bookkeeping failures after a successful send are logged and swallowed
+  (never fail the delivery), so the outbox never retries and duplicates a
+  message.
+
 Generic webhook body (JSON):
 
 ```json
@@ -286,6 +312,13 @@ Adding a channel is one new file under `src/channels/` exporting a `Channel`
   `attempts`, `last_error`, `next_attempt_at`, `created_at`. The rendered
   message (including resolved mentions) is stored in `payload`, so a retry
   sends exactly the same notification.
+
+`migrations/0002_thread_anchors.sql` adds:
+
+- `thread_anchors` — primary key `(channel, target, thread_key)`,
+  `root_message_id`, `created_at`, `updated_at`. Currently used by the Feishu
+  channel (`channel = "feishu"`, `target = chat_id`, `thread_key = repo`) to
+  send later messages as thread replies under the first root message.
 
 Outbox status machine:
 

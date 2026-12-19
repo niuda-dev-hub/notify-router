@@ -1,12 +1,22 @@
 /**
- * Minimal D1 shim over Node's built-in `node:sqlite`, running the real
- * migrations/0001_init.sql so SQL is exercised for real in unit tests.
+ * Minimal D1 shim over Node's built-in `node:sqlite`, running every
+ * migrations/*.sql file in filename order so SQL is exercised for real.
  */
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MIGRATION_PATH = fileURLToPath(new URL("../../migrations/0001_init.sql", import.meta.url).href);
+const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url).href);
+
+/** All migrations in filename order (0001_init.sql, 0002_thread_anchors.sql, …). */
+function loadMigrations(): string {
+  return readdirSync(MIGRATIONS_DIR)
+    .filter((name) => name.endsWith(".sql"))
+    .sort()
+    .map((name) => readFileSync(join(MIGRATIONS_DIR, name), "utf8"))
+    .join("\n");
+}
 
 class FakeStatement {
   private readonly db: DatabaseSync;
@@ -57,6 +67,6 @@ class FakeDatabase {
 
 export function createTestDb(): D1Database {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(MIGRATION_PATH, "utf8"));
+  raw.exec(loadMigrations());
   return new FakeDatabase(raw) as unknown as D1Database;
 }
