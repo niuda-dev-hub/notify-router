@@ -27,6 +27,7 @@ function mockChannels(opts: { feishu?: "ok" | "fail"; telegram?: "ok" | "fail" }
       }
       if (url.includes("open.feishu.cn")) {
         if (opts.feishu === "fail") return jsonResponse({ code: 999, msg: "server busy" }, 500);
+        if (url.includes("/reply")) return jsonResponse({ code: 0, msg: "ok", data: { message_id: "om_reply_1" } });
         return jsonResponse({ code: 0, msg: "ok", data: { message_id: "om_1" } });
       }
       if (url.includes("api.telegram.org")) {
@@ -227,5 +228,77 @@ describe("retryOutbox", () => {
     });
     const [row] = await outboxRows(env.DB);
     expect(row).toMatchObject({ status: "sent", attempts: 1 });
+  });
+
+  it("anchors immediate sends per chat+repo: second delivery replies under the first root", async () => {
+    const env = makeEnv();
+    const calls = mockChannels();
+
+    const first = await processDelivery(env, env.DB, delivery({ deliveryId: "d-thread-1" }), NOW);
+    const second = await processDelivery(env, env.DB, delivery({ deliveryId: "d-thread-2" }), NOW + 1000);
+    expect(first).toEqual({ matched: 1, enqueued: 1, sent: 1, failed: 0 });
+    expect(second).toEqual({ matched: 1, enqueued: 1, sent: 1, failed: 0 });
+
+    const roots = calls.filter((u) => u.includes("/im/v1/messages?receive_id_type=chat_id"));
+    const replies = calls.filter((u) => u.includes("/reply"));
+    expect(roots).toHaveLength(1);
+    expect(replies).toEqual([
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_1/reply",
+    ]);
+
+    const anchors = await env.DB.prepare("SELECT * FROM thread_anchors").all<any>();
+    expect(anchors.results).toHaveLength(1);
+    expect(anchors.results[0]).toMatchObject({
+      channel: "feishu",
+      target: "oc_test_chat",
+      thread_key: "niuda-dev-hub/notify-router",
+      root_message_id: "om_1",
+    });
+  });
+
+  it("uses the existing anchor when scheduled() retries an outbox row", async () => {
+    const env = makeEnv();
+    const nowIso = new Date(NOW).toISOString();
+    await env.DB.prepare(
+      "INSERT INTO thread_anchors (channel, target, thread_key, root_message_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+      .bind("feishu", "oc_test_chat", "niuda-dev-hub/notify-router", "om_seed_root", nowIso, nowIso)
+      .run();
+    const dueIso = new Date(NOW - 10_000).toISOString();
+    await env.DB.prepare(
+      "INSERT INTO outbox (delivery_id, channel, target, payload, status, attempts, last_error, next_attempt_at, created_at) VALUES (?, ?, ?, ?, 'failed', 1, 'previous error', ?, ?)",
+    )
+      .bind(
+        "d-thread-retry",
+        "feishu",
+        "oc_test_chat",
+        JSON.stringify({
+          deliveryId: "d-thread-retry",
+          event: "pull_request",
+          action: "opened",
+          repo: "niuda-dev-hub/notify-router",
+          title: "PR #42 opened: Add retry backoff",
+          lines: [],
+          mentions: [],
+        }),
+        dueIso,
+        dueIso,
+      )
+      .run();
+
+    const calls = mockChannels();
+    expect(await retryOutbox(env, env.DB, NOW)).toEqual({
+      attempted: 1,
+      sent: 1,
+      failed: 0,
+      dead: 0,
+    });
+
+    expect(calls.filter((u) => u.includes("/im/v1/messages?receive_id_type=chat_id"))).toHaveLength(0);
+    expect(calls.filter((u) => u.includes("/reply"))).toEqual([
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_seed_root/reply",
+    ]);
+    const [row] = await outboxRows(env.DB);
+    expect(row).toMatchObject({ status: "sent", attempts: 2, last_error: null });
   });
 });
