@@ -1,0 +1,30 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "notify-router"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# D1 is the only durable store (no KV). Replace database_id with the real id
+# printed by `wrangler d1 create notify-router`.
+[[d1_databases]]
+binding = "DB"
+database_name = "notify-router"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[triggers]
+# Retry pending/failed outbox rows with backoff.
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
+
+# Secrets (set with `wrangler secret put <NAME>`), never committed:
+#   GITHUB_WEBHOOK_SECRET  GitHub webhook HMAC secret
+#   ROUTES_JSON            routing rules + mention mapping (see routes.example.json)
+#   FEISHU_APP_ID          Feishu self-built app id
+#   FEISHU_APP_SECRET      Feishu self-built app secret
+#   TELEGRAM_BOT_TOKEN     Telegram bot token
+#   WEBHOOK_HMAC_SECRET    optional: HMAC secret for generic webhook payloads
+# Optional plain vars:
+#   OUTBOX_MAX_ATTEMPTS    default 5
