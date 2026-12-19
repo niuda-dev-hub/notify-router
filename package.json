@@ -1,0 +1,27 @@
+{
+  "name": "notify-router",
+  "version": "1.0.0",
+  "description": "GitHub webhook → multi-channel notification router on Cloudflare Workers (D1 outbox, no KV)",
+  "license": "MIT",
+  "author": "niuda-dev-hub",
+  "type": "module",
+  "main": "dist/worker.mjs",
+  "files": [
+    "dist/worker.mjs"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "prepack": "npm run build",
+    "deploy:dry-run": "wrangler deploy --dry-run --outdir .wrangler-dry"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251213.0",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.0",
+    "wrangler": "^4.176.0"
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "mentions": {
+    "logins": {
+      "octocat": {
+        "feishu": "ou_00000000000000000000000000000000",
+        "telegram": "octocat_demo"
+      },
+      "reviewer-demo": {
+        "feishu": "ou_00000000000000000000000000000001",
+        "telegram": "reviewer_demo"
+      }
+    },
+    "default": {
+      "feishu": [
+        { "id": "ou_00000000000000000000000000000002", "name": "On call" }
+      ],
+      "telegram": ["oncall_demo"]
+    }
+  },
+  "routes": [
+    {
+      "name": "PR ready for review → Feishu",
+      "match": {
+        "repo": ["niuda-dev-hub/*"],
+        "event": ["pull_request"],
+        "action": ["opened", "ready_for_review", "reopened"],
+        "filters": {
+          "draft": false,
+          "branch": "main"
+        }
+      },
+      "mention": ["author", "reviewer"],
+      "channels": [
+        { "type": "feishu", "target": "oc_00000000000000000000000000000000" }
+      ]
+    },
+    {
+      "name": "CI failures on main → Telegram + generic webhook",
+      "match": {
+        "repo": ["niuda-dev-hub/*"],
+        "event": ["workflow_run"],
+        "action": ["completed"],
+        "filters": {
+          "conclusion": ["failure", "timed_out"],
+          "branch": "main"
+        }
+      },
+      "mention": ["actor", "octocat"],
+      "channels": [
+        { "type": "telegram", "target": "-1000000000000" },
+        { "type": "webhook", "target": "https://example.com/hooks/notify-router" }
+      ]
+    },
+    {
+      "name": "Issues opened anywhere → Feishu",
+      "match": {
+        "repo": ["*"],
+        "event": ["issues"],
+        "action": ["opened"]
+      },
+      "mention": ["assignee"],
+      "channels": [
+        { "type": "feishu", "target": "oc_00000000000000000000000000000001" }
+      ]
+    }
+  ]
+}

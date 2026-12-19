@@ -1,0 +1,52 @@
+/**
+ * Shared types for notify-router.
+ */
+
+export type ChannelType = "feishu" | "telegram" | "webhook";
+
+export const CHANNEL_TYPES: readonly ChannelType[] = ["feishu", "telegram", "webhook"] as const;
+
+/** A resolved @ mention for one specific channel. */
+export interface MentionEntry {
+  id: string;
+  name: string;
+}
+
+/** Channel-agnostic notification, rendered once and stored in the outbox. */
+export interface NotifyMessage {
+  deliveryId: string;
+  event: string;
+  action?: string;
+  repo: string;
+  title: string;
+  lines: string[];
+  url?: string;
+  mentions: MentionEntry[];
+}
+
+/**
+ * Unified channel adapter interface. One file per channel under src/channels/.
+ * Implementations read their own credentials from the Worker env when created.
+ */
+export interface Channel {
+  readonly type: ChannelType;
+  send(target: string, message: NotifyMessage): Promise<void>;
+}
+
+/** Worker bindings and secrets. */
+export interface Env {
+  DB: D1Database;
+  /** GitHub webhook HMAC secret (wrangler secret). */
+  GITHUB_WEBHOOK_SECRET: string;
+  /** JSON rule set (wrangler secret). See routes.example.json. */
+  ROUTES_JSON: string;
+  /** Feishu self-built app credentials. */
+  FEISHU_APP_ID?: string;
+  FEISHU_APP_SECRET?: string;
+  /** Telegram bot token. */
+  TELEGRAM_BOT_TOKEN?: string;
+  /** Optional HMAC secret for outbound generic webhook requests. */
+  WEBHOOK_HMAC_SECRET?: string;
+  /** Max delivery attempts before an outbox row is marked dead. Default 5. */
+  OUTBOX_MAX_ATTEMPTS?: string;
+}
