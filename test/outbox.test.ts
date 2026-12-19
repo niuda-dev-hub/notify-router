@@ -230,7 +230,7 @@ describe("retryOutbox", () => {
     expect(row).toMatchObject({ status: "sent", attempts: 1 });
   });
 
-  it("anchors immediate sends per chat+repo: second delivery replies under the first root", async () => {
+  it("anchors immediate sends per chat+repo+kind: second delivery replies under the first root", async () => {
     const env = makeEnv();
     const calls = mockChannels();
 
@@ -251,7 +251,7 @@ describe("retryOutbox", () => {
     expect(anchors.results[0]).toMatchObject({
       channel: "feishu",
       target: "oc_test_chat",
-      thread_key: "niuda-dev-hub/notify-router",
+      thread_key: "niuda-dev-hub/notify-router#pull_request:opened",
       root_message_id: "om_1",
     });
   });
@@ -262,7 +262,7 @@ describe("retryOutbox", () => {
     await env.DB.prepare(
       "INSERT INTO thread_anchors (channel, target, thread_key, root_message_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
-      .bind("feishu", "oc_test_chat", "niuda-dev-hub/notify-router", "om_seed_root", nowIso, nowIso)
+      .bind("feishu", "oc_test_chat", "niuda-dev-hub/notify-router#pull_request:opened", "om_seed_root", nowIso, nowIso)
       .run();
     const dueIso = new Date(NOW - 10_000).toISOString();
     await env.DB.prepare(
@@ -280,6 +280,8 @@ describe("retryOutbox", () => {
           title: "PR #42 opened: Add retry backoff",
           lines: [],
           mentions: [],
+          threadKind: "pull_request:opened",
+          needsAction: false,
         }),
         dueIso,
         dueIso,

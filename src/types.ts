@@ -22,6 +22,10 @@ export interface NotifyMessage {
   lines: string[];
   url?: string;
   mentions: MentionEntry[];
+  /** Event kind used for Feishu topic anchoring (e.g. "pull_request:opened"). */
+  threadKind?: string;
+  /** True for events that always deserve a brand-new topic (ready_for_review, CI failure). */
+  needsAction?: boolean;
 }
 
 /**

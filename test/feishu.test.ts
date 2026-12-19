@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildFeishuPost, feishuChannel, getTenantToken, resetFeishuTokenCache } from "../src/channels/feishu";
+import { buildMessage } from "../src/render";
 import type { NotifyMessage } from "../src/types";
-import { makeEnv } from "./helpers/fixtures";
+import { PR_PAYLOAD, WORKFLOW_PAYLOAD, makeEnv } from "./helpers/fixtures";
 
 const FIXTURE_TOKEN = ["t", "cached", "token"].join("-");
 const REPO = "niuda-dev-hub/notify-router";
@@ -18,6 +19,8 @@ const message: NotifyMessage = {
     { id: "ou_alice000000000000000000000000000", name: "Alice" },
     { id: "ou_bob00000000000000000000000000000", name: "Bob" },
   ],
+  threadKind: "pull_request:opened",
+  needsAction: false,
 };
 
 interface Call {
@@ -84,6 +87,38 @@ async function anchorRows(db: D1Database): Promise<any[]> {
     .prepare("SELECT * FROM thread_anchors ORDER BY channel, target, thread_key")
     .all<any>();
   return res.results;
+}
+
+/** D1 wrapper that records and rejects any access to thread_anchors. */
+function strictAnchorDb(baseDb: D1Database): { db: D1Database; touched: string[] } {
+  const touched: string[] = [];
+  const db = {
+    prepare(sql: string) {
+      if (sql.includes("thread_anchors")) {
+        touched.push(sql);
+        throw new Error("thread_anchors must not be touched");
+      }
+      return baseDb.prepare(sql);
+    },
+  } as unknown as D1Database;
+  return { db, touched };
+}
+
+/** Render a message through the real renderer, keeping the test mentions. */
+function renderedMessage(
+  event: string,
+  action: string | undefined,
+  payload: any,
+  overrides: Partial<NotifyMessage> = {},
+): NotifyMessage {
+  const built = buildMessage({
+    deliveryId: `d-${event}-${action ?? "updated"}`,
+    event,
+    action,
+    repo: REPO,
+    payload,
+  });
+  return { ...built, mentions: message.mentions, ...overrides };
 }
 
 beforeEach(() => {
@@ -197,7 +232,7 @@ describe("feishuChannel thread anchors", () => {
     expect(anchors[0]).toMatchObject({
       channel: "feishu",
       target: "oc_chat_1",
-      thread_key: REPO,
+      thread_key: `${REPO}#pull_request:opened`,
       root_message_id: "om_root_abc",
     });
     expect(anchors[0].created_at).toBeTruthy();
@@ -244,10 +279,12 @@ describe("feishuChannel thread anchors", () => {
     mockFeishu(calls, { rootMessageIds: ["om_a", "om_b", "om_c"] });
     const env = makeEnv();
     const channel = feishuChannel(env);
+    const OPENED_KEY = `${REPO}#pull_request:opened`;
+    const OTHER_KEY = ["niuda-dev-hub/other-repo", "pull_request:opened"].join("#");
 
-    await channel.send("oc_chat_1", message); // chat1 × repo1 → om_a
-    await channel.send("oc_chat_1", { ...message, repo: "niuda-dev-hub/other-repo" }); // chat1 × repo2 → om_b
-    await channel.send("oc_chat_2", message); // chat2 × repo1 → om_c
+    await channel.send("oc_chat_1", message); // chat1 × repo1 × opened → om_a
+    await channel.send("oc_chat_1", { ...message, repo: "niuda-dev-hub/other-repo" }); // chat1 × repo2 × opened → om_b
+    await channel.send("oc_chat_2", message); // chat2 × repo1 × opened → om_c
 
     expect(calls.filter(isRootPost)).toHaveLength(3);
     expect(calls.filter(isReply)).toHaveLength(0);
@@ -257,12 +294,12 @@ describe("feishuChannel thread anchors", () => {
     expect(
       anchors.map((a) => [a.target, a.thread_key, a.root_message_id]),
     ).toEqual([
-      ["oc_chat_1", REPO, "om_a"],
-      ["oc_chat_1", "niuda-dev-hub/other-repo", "om_b"],
-      ["oc_chat_2", REPO, "om_c"],
+      ["oc_chat_1", OPENED_KEY, "om_a"],
+      ["oc_chat_1", OTHER_KEY, "om_b"],
+      ["oc_chat_2", OPENED_KEY, "om_c"],
     ]);
 
-    // A later same chat + repo message uses that key's root.
+    // A later same chat + repo + kind message uses that key's root.
     await channel.send("oc_chat_1", { ...message, title: "Second for repo1" });
     const replies = calls.filter(isReply);
     expect(replies).toHaveLength(1);
@@ -288,6 +325,7 @@ describe("feishuChannel thread anchors", () => {
 
     const anchors = await anchorRows(env.DB);
     expect(anchors).toHaveLength(1);
+    expect(anchors[0].thread_key).toBe(`${REPO}#pull_request:opened`);
     expect(anchors[0].root_message_id).toBe("om_root_new");
 
     // Subsequent message replies under the replacement root.
@@ -352,5 +390,229 @@ describe("feishuChannel thread anchors", () => {
     expect(calls.filter(isRootPost)).toHaveLength(2);
     expect(calls.filter(isReply)).toHaveLength(0);
     expect(await anchorRows(env.DB)).toHaveLength(0);
+  });
+
+  it("does not anchor when threadKind is empty or missing", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls);
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const noKind = { ...message, threadKind: "" };
+    const missingKind = { ...message, threadKind: undefined };
+
+    await channel.send("oc_chat_1", noKind);
+    await channel.send("oc_chat_1", noKind);
+    await channel.send("oc_chat_1", missingKind);
+
+    expect(calls.filter(isRootPost)).toHaveLength(3);
+    expect(calls.filter(isReply)).toHaveLength(0);
+    expect(await anchorRows(env.DB)).toHaveLength(0);
+  });
+});
+
+describe("feishuChannel event-kind topics (v1.2)", () => {
+  it("replies under the first root for repeated events of the same kind", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_opened_root"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+
+    await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", opened);
+
+    expect(calls.filter(isRootPost)).toHaveLength(1);
+    const replies = calls.filter(isReply);
+    expect(replies).toHaveLength(1);
+    expect(replies[0].url).toBe(
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_opened_root/reply",
+    );
+    const anchors = await anchorRows(env.DB);
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0].thread_key).toBe(`${REPO}#pull_request:opened`);
+  });
+
+  it("gives opened, merged and closed PRs three independent topics for the same repo", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_open", "om_merge", "om_close"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+    const merged = renderedMessage("pull_request", "closed", {
+      ...PR_PAYLOAD,
+      action: "closed",
+      pull_request: { ...PR_PAYLOAD.pull_request, merged: true },
+    });
+    const closed = renderedMessage("pull_request", "closed", {
+      ...PR_PAYLOAD,
+      action: "closed",
+      pull_request: { ...PR_PAYLOAD.pull_request, merged: false },
+    });
+
+    expect(opened.threadKind).toBe("pull_request:opened");
+    expect(merged.threadKind).toBe("pull_request:merged");
+    expect(closed.threadKind).toBe("pull_request:closed");
+    expect(opened.needsAction).toBe(false);
+    expect(merged.needsAction).toBe(false);
+    expect(closed.needsAction).toBe(false);
+
+    await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", merged);
+    await channel.send("oc_chat_1", closed);
+
+    expect(calls.filter(isRootPost)).toHaveLength(3);
+    expect(calls.filter(isReply)).toHaveLength(0);
+
+    const anchors = await anchorRows(env.DB);
+    expect(anchors.map((a) => [a.thread_key, a.root_message_id])).toEqual([
+      [`${REPO}#pull_request:closed`, "om_close"],
+      [`${REPO}#pull_request:merged`, "om_merge"],
+      [`${REPO}#pull_request:opened`, "om_open"],
+    ]);
+
+    await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", merged);
+    await channel.send("oc_chat_1", closed);
+
+    expect(calls.filter(isRootPost)).toHaveLength(3);
+    expect(calls.filter(isReply).map((c) => c.url)).toEqual([
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_open/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_merge/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_close/reply",
+    ]);
+  });
+
+  it("separates closed (merged=false) from merged (merged=true) for the same repo", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_merged", "om_closed"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const merged = renderedMessage("pull_request", "closed", {
+      ...PR_PAYLOAD,
+      action: "closed",
+      pull_request: { ...PR_PAYLOAD.pull_request, merged: true },
+    });
+    const closed = renderedMessage("pull_request", "closed", {
+      ...PR_PAYLOAD,
+      action: "closed",
+      pull_request: { ...PR_PAYLOAD.pull_request, merged: false },
+    });
+
+    await channel.send("oc_chat_1", merged);
+    await channel.send("oc_chat_1", closed);
+    await channel.send("oc_chat_1", merged);
+    await channel.send("oc_chat_1", closed);
+
+    expect(calls.filter(isRootPost)).toHaveLength(2);
+    expect(calls.filter(isReply).map((c) => c.url)).toEqual([
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_merged/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_closed/reply",
+    ]);
+    const anchors = await anchorRows(env.DB);
+    expect(anchors.map((a) => a.thread_key)).toEqual([
+      `${REPO}#pull_request:closed`,
+      `${REPO}#pull_request:merged`,
+    ]);
+  });
+
+  it("opens a brand-new topic for every ready_for_review and keeps existing anchors intact", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_opened", "om_ready_1", "om_ready_2"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+    const ready = renderedMessage("pull_request", "ready_for_review", {
+      ...PR_PAYLOAD,
+      action: "ready_for_review",
+    });
+
+    expect(ready.threadKind).toBe("pull_request:ready_for_review");
+    expect(ready.needsAction).toBe(true);
+
+    await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", ready);
+    await channel.send("oc_chat_1", ready);
+    await channel.send("oc_chat_1", opened);
+
+    expect(calls.filter(isRootPost)).toHaveLength(3);
+    const replies = calls.filter(isReply);
+    expect(replies).toHaveLength(1);
+    expect(replies[0].url).toBe(
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_opened/reply",
+    );
+
+    const anchors = await anchorRows(env.DB);
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]).toMatchObject({
+      thread_key: `${REPO}#pull_request:opened`,
+      root_message_id: "om_opened",
+    });
+  });
+
+  it("never queries, upserts or deletes anchors for ready_for_review", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_ready_root"] });
+    const { db, touched } = strictAnchorDb(makeEnv().DB);
+    const env = makeEnv({ DB: db });
+    const ready = renderedMessage("pull_request", "ready_for_review", {
+      ...PR_PAYLOAD,
+      action: "ready_for_review",
+    });
+
+    await expect(feishuChannel(env).send("oc_chat_1", ready)).resolves.toBeUndefined();
+
+    expect(touched).toEqual([]);
+    expect(calls.filter(isRootPost)).toHaveLength(1);
+    expect(calls.filter(isReply)).toHaveLength(0);
+  });
+
+  it("opens a new root for CI failure and timed_out without touching anchors", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_fail_1", "om_fail_2", "om_timeout_1", "om_timeout_2"] });
+    const { db, touched } = strictAnchorDb(makeEnv().DB);
+    const env = makeEnv({ DB: db });
+    const channel = feishuChannel(env);
+    const failed = renderedMessage("workflow_run", "completed", WORKFLOW_PAYLOAD);
+    const timedOut = renderedMessage("workflow_run", "completed", {
+      ...WORKFLOW_PAYLOAD,
+      workflow_run: { ...WORKFLOW_PAYLOAD.workflow_run, conclusion: "timed_out" },
+    });
+
+    expect(failed.threadKind).toBe("workflow_run:failure");
+    expect(failed.needsAction).toBe(true);
+    expect(timedOut.threadKind).toBe("workflow_run:timed_out");
+    expect(timedOut.needsAction).toBe(true);
+
+    await channel.send("oc_chat_1", failed);
+    await channel.send("oc_chat_1", failed);
+    await channel.send("oc_chat_1", timedOut);
+    await channel.send("oc_chat_1", timedOut);
+
+    expect(touched).toEqual([]);
+    expect(calls.filter(isRootPost)).toHaveLength(4);
+    expect(calls.filter(isReply)).toHaveLength(0);
+  });
+
+  it("still anchors successful workflow_run events under their own kind", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_success_root"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const success = renderedMessage("workflow_run", "completed", {
+      ...WORKFLOW_PAYLOAD,
+      workflow_run: { ...WORKFLOW_PAYLOAD.workflow_run, conclusion: "success" },
+    });
+
+    expect(success.threadKind).toBe("workflow_run:success");
+    expect(success.needsAction).toBe(false);
+
+    await channel.send("oc_chat_1", success);
+    await channel.send("oc_chat_1", success);
+
+    expect(calls.filter(isRootPost)).toHaveLength(1);
+    expect(calls.filter(isReply)).toHaveLength(1);
+    const anchors = await anchorRows(env.DB);
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0].thread_key).toBe(`${REPO}#workflow_run:success`);
   });
 });
