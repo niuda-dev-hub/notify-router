@@ -122,7 +122,11 @@ export function feishuChannel(env: Env): Channel {
       const token = await getTenantToken(appId, appSecret);
       const post = buildFeishuPost(message);
       const content = JSON.stringify({ zh_cn: post, en_us: post });
-      const threadKey = typeof message.repo === "string" ? message.repo.trim() : "";
+      const needsAction = message.needsAction === true;
+      const repoPart = !needsAction && typeof message.repo === "string" ? message.repo.trim() : "";
+      const kindPart =
+        !needsAction && typeof message.threadKind === "string" ? message.threadKind.trim() : "";
+      const threadKey = repoPart && kindPart ? `${repoPart}#${kindPart}` : "";
       const db = env.DB;
 
       let anchor: ThreadAnchorRow | null = null;

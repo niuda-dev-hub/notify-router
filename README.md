@@ -249,26 +249,36 @@ Feishu specifics:
 
 ### Feishu topic threading
 
-Feishu notifications are anchored per **chat × repository** so one repository
-does not open a new topic for every event:
+Feishu notifications are anchored per **chat × repository × event kind** so
+related events share one topic while different kinds stay separate:
 
-- The first message for a `(chat_id, repo)` is posted as a normal new message
-  (`POST /im/v1/messages`); its `data.message_id` is stored in
+- The event kind (`threadKind`) is computed once from the GitHub payload in
+  `src/render.ts`: `pull_request:<verb>` (`merged` and `closed` are distinct),
+  `issues:<action>`, `workflow_run:<conclusion or status>`,
+  `release:<action>`, `issue_comment:<action>`,
+  `pull_request_review:<action>`, and `<event>:<action ?? "updated">` for
+  anything else.
+- The first message for a `(chat_id, repo, kind)` is posted as a normal new
+  message (`POST /im/v1/messages`); its `data.message_id` is stored in
   `thread_anchors` (`channel = "feishu"`, `target = chat_id`,
-  `thread_key = repo`).
-- Later messages for the same `(chat_id, repo)` are posted as replies under
-  that root: `POST /open-apis/im/v1/messages/{root_message_id}/reply` with
-  `{ "msg_type": "post", "content": …, "reply_in_thread": true }` (same
+  `thread_key = <repo>#<threadKind>`). Messages with an empty `repo` or empty
+  `threadKind` are never anchored.
+- Later messages for the same `(chat_id, repo, kind)` are posted as replies
+  under that root: `POST /open-apis/im/v1/messages/{root_message_id}/reply`
+  with `{ "msg_type": "post", "content": …, "reply_in_thread": true }` (same
   `zh_cn` + `en_us` `post` payload). In a **topic chat** the reply lands in
-  the root's topic, so the group shows one topic per repository; in a
+  the root's topic, so the group shows one topic per event kind; in a
   **normal group** the same call appears as a threaded reply under the root.
+- **Action-needed events always open a brand-new topic** and never read, write
+  or delete anchors: `pull_request` `ready_for_review`, and completed
+  `workflow_run` with conclusion `failure` or `timed_out`. Each such event is
+  sent as a new normal root message (`POST /im/v1/messages`).
 - If the reply fails because the root is gone (recalled/deleted), the anchor
   is deleted, one new root message is sent, and the new `message_id` becomes
   the anchor (single fallback; if that send also fails the error propagates so
   the outbox retries).
-- Messages with an empty `repo` are never anchored and always send a new
-  message. Immediate sends and `scheduled()` outbox retries use the same
-  logic; no extra configuration fields are needed.
+- Immediate sends and `scheduled()` outbox retries use the same logic; no
+  extra configuration fields or schema migrations are needed.
 - Anchor bookkeeping failures after a successful send are logged and swallowed
   (never fail the delivery), so the outbox never retries and duplicates a
   message.
@@ -317,8 +327,9 @@ Adding a channel is one new file under `src/channels/` exporting a `Channel`
 
 - `thread_anchors` — primary key `(channel, target, thread_key)`,
   `root_message_id`, `created_at`, `updated_at`. Currently used by the Feishu
-  channel (`channel = "feishu"`, `target = chat_id`, `thread_key = repo`) to
-  send later messages as thread replies under the first root message.
+  channel (`channel = "feishu"`, `target = chat_id`,
+  `thread_key = <repo>#<event kind>`) to send later messages as thread replies
+  under the first root message.
 
 Outbox status machine:
 

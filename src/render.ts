@@ -8,6 +8,52 @@ export interface RenderedBase {
   title: string;
   lines: string[];
   url?: string;
+  threadKind: string;
+  needsAction: boolean;
+}
+
+/**
+ * Stable event kind for Feishu topic keys, plus whether the event should always
+ * open a brand-new topic (action needed by a human).
+ */
+export function eventThreading(
+  event: string,
+  action: string | undefined,
+  payload: any,
+): { threadKind: string; needsAction: boolean } {
+  const act = action ?? "updated";
+  switch (event) {
+    case "pull_request": {
+      const verb =
+        action === "closed"
+          ? payload?.pull_request?.merged
+            ? "merged"
+            : "closed"
+          : action ?? "updated";
+      return {
+        threadKind: `pull_request:${verb}`,
+        needsAction: action === "ready_for_review",
+      };
+    }
+    case "issues":
+      return { threadKind: `issues:${act}`, needsAction: false };
+    case "workflow_run": {
+      const run = payload?.workflow_run ?? {};
+      const outcome = run.conclusion ?? run.status ?? "updated";
+      return {
+        threadKind: `workflow_run:${outcome}`,
+        needsAction: run.conclusion === "failure" || run.conclusion === "timed_out",
+      };
+    }
+    case "release":
+      return { threadKind: `release:${act}`, needsAction: false };
+    case "issue_comment":
+      return { threadKind: `issue_comment:${act}`, needsAction: false };
+    case "pull_request_review":
+      return { threadKind: `pull_request_review:${act}`, needsAction: false };
+    default:
+      return { threadKind: `${event}:${act}`, needsAction: false };
+  }
 }
 
 function login(v: any): string | undefined {
@@ -79,7 +125,8 @@ export function describeEvent(event: string, action: string | undefined, payload
   }
 
   if (actor) add("Actor", actor);
-  return { title, lines, url };
+  const { threadKind, needsAction } = eventThreading(event, action, payload);
+  return { title, lines, url, threadKind, needsAction };
 }
 
 export interface MessageInput {
@@ -104,5 +151,7 @@ export function buildMessage(input: MessageInput): NotifyMessage {
     lines,
     url: described.url,
     mentions: [],
+    threadKind: described.threadKind,
+    needsAction: described.needsAction,
   };
 }
