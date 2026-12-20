@@ -8,6 +8,7 @@
 import type { Env } from "./types";
 import { verifyGitHubSignature } from "./signature";
 import { recordDelivery, processDelivery, retryOutbox, type DeliveryInput } from "./delivery";
+import { handleApi } from "./api";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -95,6 +96,12 @@ export default {
     }
     if (url.pathname === "/health" && request.method === "GET") {
       return json({ ok: true, service: "notify-router" }, 200);
+    }
+    if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+      return handleApi(request, env);
+    }
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
     }
     return json({ error: "not_found" }, 404);
   },

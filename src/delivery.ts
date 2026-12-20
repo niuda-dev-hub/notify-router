@@ -3,7 +3,8 @@
  * The outbox table is the durable retry queue (retried by scheduled()).
  */
 import type { Env, NotifyMessage, ChannelType } from "./types";
-import { parseConfig, type RouterConfig } from "./config";
+import { type RouterConfig } from "./config";
+import { loadConfig } from "./config-store";
 import { matchRoutes } from "./router";
 import { resolveMentions } from "./mentions";
 import { buildMessage } from "./render";
@@ -153,7 +154,7 @@ export async function processDelivery(
   nowMs: number = Date.now(),
   configOverride?: RouterConfig,
 ): Promise<ProcessResult> {
-  const config = configOverride ?? parseConfig(env.ROUTES_JSON);
+  const config = configOverride ?? (await loadConfig(env, db)).config;
   const repo = delivery.repo ?? "";
   const action = delivery.action ?? undefined;
 

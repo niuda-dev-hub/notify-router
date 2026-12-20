@@ -28,7 +28,8 @@ GitHub POST /gh
   ├─ immediately return 200 {"status":"accepted","delivery_id":"…"}
   │
   └─ in ctx.waitUntil() (response already sent):
-       parse ROUTES_JSON → match rules (repo / event / action / filters)
+       load config (D1 config table first, ROUTES_JSON fallback when no row)
+       → match rules (repo / event / action / filters)
        → for each matched rule × each channel: resolve @ mentions → render message
        → insert outbox row (status=pending, attempts=0) → try sending once immediately
            success → outbox: sent, attempts=1
@@ -50,19 +51,22 @@ Key points:
   on a redelivery, so redelivering never produces a duplicate notification.
 - **No matching rule is not an error**: `deliveries` has the row, `outbox` is
   empty, no log error.
-- **Invalid `ROUTES_JSON`**: `processDelivery` throws, the Worker catches it in
-  `waitUntil` and logs `notify-router: delivery processing failed` +
-  `invalid ROUTES_JSON: <field path>`; the delivery is already stored in
-  `deliveries` for inspection, never silently dropped.
+- **Invalid config** (either the D1 row or the fallback `ROUTES_JSON` is
+  invalid): `processDelivery` throws, the Worker catches it in `waitUntil` and
+  logs `notify-router: delivery processing failed` + `invalid config: <field
+  path>` (the `ROUTES_JSON` prefix stays `invalid ROUTES_JSON:`); the delivery
+  is already stored in `deliveries` for inspection, never silently dropped.
 - **Messages are rendered when written to the outbox** (including resolved @
   mentions), so a retry sends exactly the same content as the first attempt.
 - **Leftover `pending` rows** (from an interrupted `waitUntil`) are picked up and
   retried by cron too.
 
-## 2. Full `ROUTES_JSON` schema
+## 2. Config schema (D1 `config` table / `ROUTES_JSON` fallback)
 
-Rules live **only** in the `ROUTES_JSON` secret (a single secret is capped at
-5.1 kB, see [deploy.en.md](deploy.en.md#33-the-51-kb-limit-on-routes_json)).
+Rules live in the D1 `config` table (single row, `id = 1`, see section 8); the
+`ROUTES_JSON` secret is only read as a fallback while D1 has no config row.
+Once stored in D1 the 5.1 kB single-secret limit no longer applies (see
+[deploy.en.md](deploy.en.md#33-the-51-kb-limit-on-routes_json)).
 `routes.example.json` is a template with fake ids and is never loaded at
 runtime.
 
@@ -156,8 +160,10 @@ Two extra runtime rules for `changedLabel` (mirroring the parse-time checks):
 
 ### 2.4 Strict validation and errors
 
-`parseConfig` throws `Error("invalid ROUTES_JSON: …")` with the field path for
-any invalid input:
+`parseConfigObject(value)` (used for the D1 row and `PUT /api/config`) throws
+`Error("invalid config: …")` for any invalid input; `parseConfig(raw)` (the
+`ROUTES_JSON` secret) rewrites the prefix to `invalid ROUTES_JSON: `. Both
+messages carry the field path:
 
 | Case | Example error |
 | --- | --- |
@@ -465,7 +471,12 @@ normally under `workflow_run:<conclusion>`.)
 | --- | --- | --- |
 | `POST` | `/gh` | `200 {"status":"accepted","delivery_id":"…"}`; `200 {"status":"duplicate","delivery_id":"…"}`; `200 {"status":"pong"}` (`ping`); `401 {"error":"invalid_signature"}`; `400 {"error":"missing_event"}` / `{"error":"missing_delivery"}` / `{"error":"invalid_json"}`; `500 {"error":"webhook_secret_not_configured"}` / `{"error":"storage_unavailable"}` |
 | `GET` | `/health` | `200 {"ok":true,"service":"notify-router"}` |
-| anything else | any | `404 {"error":"not_found"}` (only `POST /gh` and `GET /health` are handled) |
+| `GET` | `/api/config` | `200 {"config":{…},"source":"d1"\|"secret","updated_at":"<iso>"\|null}` (needs `ADMIN_TOKEN`) |
+| `PUT` | `/api/config` | body `{"config":{…},"note":"optional"}`; `200 {"ok":true,"updated_at":"…","routes":<count>}`; invalid → `400 {"error":"invalid_config","message":"…"}`; bad body → `400 {"error":"invalid_body"}` |
+| `GET` | `/api/revisions?limit=20` | `200 {"revisions":[{"id","created_at","note","routes"}]}`, newest first; `limit` defaults to 20, max 100, invalid → `400 {"error":"invalid_limit"}` |
+| `GET` | `/api/revisions/{id}` | `200 {"id","created_at","note","config":{…}}`; missing → `404 {"error":"not_found"}` |
+| `GET` | `/` | Admin page (Workers static assets, see 6.2) |
+| anything else | any | `404 {"error":"not_found"}` (`/gh`, `/health` and `/api/*` are handled by the Worker; everything else goes to `ASSETS`; without an `ASSETS` binding it is 404) |
 
 `POST /gh` request headers:
 
@@ -475,7 +486,53 @@ normally under `workflow_run:<conclusion>`.)
 | `X-GitHub-Event` | yes | Event name; `ping` answers pong |
 | `X-GitHub-Delivery` | yes (except `ping`) | Dedupe key |
 
-All responses are `Content-Type: application/json; charset=utf-8`.
+All JSON responses are `Content-Type: application/json; charset=utf-8` (`/` is
+HTML).
+
+### 6.1 Admin API (`/api/*`)
+
+Auth: request header `Authorization: Bearer <ADMIN_TOKEN>`, constant-time
+compare (`timingSafeEqual` in `src/signature.ts`).
+
+- `ADMIN_TOKEN` unset → every `/api/*` returns `503 {"error":"admin_token_not_configured"}`.
+- Missing header / not `Bearer …` / wrong token → `401 {"error":"unauthorized"}`.
+- Unknown `/api/*` path or method → `404 {"error":"not_found"}`.
+
+`PUT /api/config`:
+
+- Validated with `parseConfigObject` (same validator as D1 reads and
+  `ROUTES_JSON`); failure → `400 {"error":"invalid_config","message":"<original
+  error with field path>"}` and **nothing is written**.
+- Success → one `config_revisions` row plus an upsert of `config` (`id = 1`)
+  using the same `new Date().toISOString()` timestamp, returns
+  `200 {"ok":true,"updated_at":"…","routes":<count>}`.
+- Takes effect for the next delivery immediately (the next `processDelivery`
+  reads the D1 row).
+- Body not valid JSON / not an object / missing `config` / non-string `note` →
+  `400 {"error":"invalid_body"}`.
+
+`GET /api/config`'s `source` says where the effective config comes from: `d1`
+means the `config` table (`updated_at` is that row's timestamp), `secret` means
+D1 has no config yet and `ROUTES_JSON` is used (`updated_at` is `null`).
+
+### 6.2 Admin page (`/`)
+
+`/` is served from `web/index.html` (single file, inline CSS/JS, no external
+CDN, works offline, Chinese UI):
+
+1. Enter the admin token (kept in `sessionStorage` only; retype after reopening).
+2. "加载配置" → `GET /api/config`, shows the source and updated time.
+3. Rule summary list: `name`, `repo`, `event`, `action`, `filters`, `channels`
+   (type + target), `mention` for each rule.
+4. Whole-config JSON editor + "保存" → `PUT /api/config`; on 400 the raw
+   `message` is displayed; on success the summary refreshes.
+5. Revision list → clicking one calls `GET /api/revisions/{id}` and fills its
+   `config` into the editor (fill only, never auto-saves).
+
+`wrangler.toml`'s `[assets]` binds `./web` as `ASSETS` and deliberately does
+**not** set `not_found_handling` (SPA fallback would turn `/gh` 404s into
+index.html). `/gh`, `/health` and `/api/*` are handled by the Worker first;
+only other paths reach `ASSETS.fetch`.
 
 ## 7. Channels and the generic webhook payload
 
@@ -545,6 +602,18 @@ line; a failed send (non-2xx or `ok !== true`) throws so the outbox retries.
   `root_message_id`, `created_at`, `updated_at`. Currently used by the Feishu
   channel (`channel = "feishu"`, `target = chat_id`,
   `thread_key = <repo>#<threadKind>`).
+
+`migrations/0003_config.sql`:
+
+- `config`: single-row table (`id INTEGER PRIMARY KEY CHECK (id = 1)`), `json`
+  (normalised `RouterConfig` JSON string, same shape as `routes.example.json`),
+  `updated_at` (ISO timestamp). The effective config.
+- `config_revisions`: `id` (autoincrement PK), `json`, `note` (nullable),
+  `created_at`. One row appended per save; newest first (`ORDER BY id DESC`).
+
+Read order (`loadConfig`): D1 `config` has a row → use it (`source = "d1"`);
+no row → fall back to `env.ROUTES_JSON` (`source = "secret"`); neither →
+throw (`invalid ROUTES_JSON: ROUTES_JSON is empty`).
 
 Outbox state machine:
 

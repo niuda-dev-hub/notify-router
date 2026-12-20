@@ -24,7 +24,8 @@ GitHub POST /gh
   ├─ 立刻回 200 {"status":"accepted","delivery_id":"…"}
   │
   └─ ctx.waitUntil() 里（响应已返回）：
-       解析 ROUTES_JSON → 按规则匹配（repo / event / action / filters）
+       读取配置（D1 config 表优先，没有行时回落 ROUTES_JSON）
+       → 按规则匹配（repo / event / action / filters）
        → 每条命中的规则 × 每个渠道：解析 @ 人 → 渲染消息
        → 写 outbox（status=pending, attempts=0）→ 立刻尝试发送一次
            成功 → outbox: sent, attempts=1
@@ -43,13 +44,13 @@ cron scheduled()（*/5 * * * *）
 - **验签用的是原始 body 字节**，不是解析后的 JSON 再序列化。
 - **去重键是 `X-GitHub-Delivery`**。GitHub 重发（Redeliver）时该头与原投递相同，所以重发不会造成重复通知。
 - **规则匹配失败（没命中）** 不算错误：`deliveries` 有记录，`outbox` 为空，日志无异常。
-- **`ROUTES_JSON` 非法** 时 `processDelivery` 抛错，Worker 在 `waitUntil` 里捕获并打日志 `notify-router: delivery processing failed` + `invalid ROUTES_JSON: <字段路径>`；投递已经存进 `deliveries` 供排查，不会静默丢。
+- **配置非法**（D1 里那行或回落的 `ROUTES_JSON` 不合法）时 `processDelivery` 抛错，Worker 在 `waitUntil` 里捕获并打日志 `notify-router: delivery processing failed` + `invalid config: <字段路径>`（来自 `ROUTES_JSON` 时前缀仍是 `invalid ROUTES_JSON:`）；投递已经存进 `deliveries` 供排查，不会静默丢。
 - **消息在写 outbox 时就渲染定型**（含解析好的 @ 人），所以重试发出去的内容和首发完全一致。
 - **`pending` 残留**（`waitUntil` 被中断）也会被 cron 捡起来重试。
 
-## 2. `ROUTES_JSON` 完整 schema
+## 2. 配置 schema（D1 `config` 表 / `ROUTES_JSON` 回落）
 
-规则只存在 `ROUTES_JSON` 这个 secret 里（单条 secret 5.1 kB 上限，见 [deploy.md](deploy.md#33-routes_json-的-51-kb-上限)）。`routes.example.json` 是假 ID 模板，运行时不会加载。
+规则存在 D1 的 `config` 表（单行，`id = 1`，见第 8 节）；只有 D1 里还没有配置行时才回落读 `ROUTES_JSON` secret。存进 D1 后不再受单条 secret 5.1 kB 上限约束（见 [deploy.md](deploy.md#33-routes_json-的-51-kb-上限已不再受限--配置存-d1)）。`routes.example.json` 是假 ID 模板，运行时不会加载。
 
 ```json
 {
@@ -132,7 +133,7 @@ cron scheduled()（*/5 * * * *）
 
 ### 2.4 严格校验与报错
 
-`parseConfig` 对任何非法输入都抛 `Error("invalid ROUTES_JSON: …")`，消息里带字段路径：
+`parseConfigObject(value)`（D1 行、管理 API 的 `PUT /api/config` 用）对任何非法输入都抛 `Error("invalid config: …")`；`parseConfig(raw)`（`ROUTES_JSON` secret）把前缀换成 `invalid ROUTES_JSON: `。两者消息里都带字段路径：
 
 | 情况 | 报错示例 |
 | --- | --- |
@@ -387,7 +388,12 @@ cron scheduled()（*/5 * * * *）
 | --- | --- | --- |
 | `POST` | `/gh` | `200 {"status":"accepted","delivery_id":"…"}`；`200 {"status":"duplicate","delivery_id":"…"}`；`200 {"status":"pong"}`（`ping`）；`401 {"error":"invalid_signature"}`；`400 {"error":"missing_event"}` / `{"error":"missing_delivery"}` / `{"error":"invalid_json"}`；`500 {"error":"webhook_secret_not_configured"}` / `{"error":"storage_unavailable"}` |
 | `GET` | `/health` | `200 {"ok":true,"service":"notify-router"}` |
-| 其它 | 任意 | `404 {"error":"not_found"}`（只处理 `POST /gh` 和 `GET /health`） |
+| `GET` | `/api/config` | `200 {"config":{…},"source":"d1"\|"secret","updated_at":"<iso>"\|null}`（需 `ADMIN_TOKEN`） |
+| `PUT` | `/api/config` | body `{"config":{…},"note":"可选"}`；`200 {"ok":true,"updated_at":"…","routes":<条数>}`；非法 → `400 {"error":"invalid_config","message":"…"}`；body 不对 → `400 {"error":"invalid_body"}` |
+| `GET` | `/api/revisions?limit=20` | `200 {"revisions":[{"id","created_at","note","routes"}]}`，新的在前；`limit` 默认 20、最大 100，非法 → `400 {"error":"invalid_limit"}` |
+| `GET` | `/api/revisions/{id}` | `200 {"id","created_at","note","config":{…}}`；不存在 → `404 {"error":"not_found"}` |
+| `GET` | `/` | 管理页（Workers 静态资源，见 6.2） |
+| 其它 | 任意 | `404 {"error":"not_found"}`（`/gh`、`/health`、`/api/*` 由 Worker 处理，其余交给 `ASSETS` 静态资源；没有 `ASSETS` 绑定时一律 404） |
 
 `POST /gh` 请求头：
 
@@ -397,7 +403,36 @@ cron scheduled()（*/5 * * * *）
 | `X-GitHub-Event` | 是 | 事件名；`ping` 直接回 pong |
 | `X-GitHub-Delivery` | 是（`ping` 除外） | 去重键 |
 
-响应均为 `Content-Type: application/json; charset=utf-8`。
+响应均为 `Content-Type: application/json; charset=utf-8`（`/` 是 HTML）。
+
+### 6.1 管理 API（`/api/*`）
+
+鉴权：请求头 `Authorization: Bearer <ADMIN_TOKEN>`，常量时间比较（`src/signature.ts` 的 `timingSafeEqual`）。
+
+- `ADMIN_TOKEN` 没配 → 所有 `/api/*` 回 `503 {"error":"admin_token_not_configured"}`。
+- 缺头 / 不是 `Bearer …` / token 不对 → `401 {"error":"unauthorized"}`。
+- 未知 `/api/*` 路径或方法 → `404 {"error":"not_found"}`。
+
+`PUT /api/config` 的行为：
+
+- 走 `parseConfigObject` 校验（与 D1 读取、`ROUTES_JSON` 同一套校验器）；失败 → `400 {"error":"invalid_config","message":"<带字段路径的报错原文>"}` 且**不落库**。
+- 成功 → 同一时间戳 `new Date().toISOString()` 写入 `config_revisions`（一行）并 upsert `config`（`id = 1`），返回 `200 {"ok":true,"updated_at":"…","routes":<条数>}`。
+- 立刻对后续投递生效（下一次 `processDelivery` 读到的就是 D1 里这份）。
+- body 不是合法 JSON / 不是对象 / 缺 `config` / `note` 不是字符串 → `400 {"error":"invalid_body"}`。
+
+`GET /api/config` 的 `source` 告诉你当前生效配置来自哪里：`d1` 表示读的 `config` 表（`updated_at` 是该行时间），`secret` 表示 D1 还没配置、回落到 `ROUTES_JSON`（`updated_at` 为 `null`）。
+
+### 6.2 管理页（`/`）
+
+`/` 由 `web/index.html` 提供（单文件、内联 CSS/JS、无外部 CDN，离线可用，中文界面）：
+
+1. 填管理 token（只存 `sessionStorage`，页面重开要重填）。
+2. 「加载配置」→ `GET /api/config`，显示来源与更新时间。
+3. 规则摘要列表：每条显示 `name`、`repo`、`event`、`action`、`filters`、`channels`（type + target）、`mention`。
+4. 整份配置 JSON 编辑框 +「保存」→ `PUT /api/config`；400 时把 `message` 原文显示出来；成功后刷新摘要。
+5. 历史版本列表 → 点某一版 `GET /api/revisions/{id}`，把它的 `config` 填进编辑框（只填不自动保存）。
+
+`wrangler.toml` 的 `[assets]` 把 `./web` 作为静态资源绑定为 `ASSETS`，并**故意不设 `not_found_handling`**（SPA fallback 会把 `/gh` 的 404 变成 index.html）。`/gh`、`/health`、`/api/*` 由 Worker 先处理，其余路径才交给 `ASSETS.fetch`。
 
 ## 7. 渠道与通用 webhook 载荷
 
@@ -450,6 +485,13 @@ Telegram 细节：标题加粗、正文逐行转义 HTML（`& < > "`），URL �
 `migrations/0002_thread_anchors.sql`：
 
 - `thread_anchors`：主键 `(channel, target, thread_key)`，`root_message_id`、`created_at`、`updated_at`。目前由飞书渠道使用（`channel = "feishu"`、`target = chat_id`、`thread_key = <repo>#<threadKind>`）。
+
+`migrations/0003_config.sql`：
+
+- `config`：单行表（`id INTEGER PRIMARY KEY CHECK (id = 1)`），`json`（整份 `RouterConfig` 的规范化 JSON 字符串，形状同 `routes.example.json`）、`updated_at`（ISO 时间戳）。当前生效的配置。
+- `config_revisions`：`id`（自增 PK）、`json`、`note`（可空）、`created_at`。每次保存追加一行，新的在前（`ORDER BY id DESC`）。
+
+读取顺序（`loadConfig`）：D1 `config` 有行 → 用它（`source = "d1"`）；没行 → 回落 `env.ROUTES_JSON`（`source = "secret"`）；两样都没有 → 抛错（`invalid ROUTES_JSON: ROUTES_JSON is empty`）。
 
 `outbox` 状态机：
 

@@ -49,6 +49,7 @@ npx wrangler d1 migrations apply notify-router --remote
 
 - `0001_init.sql` → `deliveries`、`outbox`（含两个索引）
 - `0002_thread_anchors.sql` → `thread_anchors`（飞书话题锚定）
+- `0003_config.sql` → `config`（单行，当前生效配置）、`config_revisions`（版本历史）
 
 `--remote` 是操作线上 D1；本地开发用 `--local`。
 
@@ -59,7 +60,8 @@ npx wrangler d1 migrations apply notify-router --remote
 | 名称 | 类型 | 必填 | 默认 | 用途 |
 | --- | --- | --- | --- | --- |
 | `GITHUB_WEBHOOK_SECRET` | secret | 是 | — | 校验 `X-Hub-Signature-256` 的 HMAC secret；没配时 `POST /gh` 直接回 `500 {"error":"webhook_secret_not_configured"}` |
-| `ROUTES_JSON` | secret | 是 | — | 路由规则 + @ 人映射（JSON 字符串）。**单条 secret 有 5.1 kB 上限**，见下 |
+| `ROUTES_JSON` | secret | 否（D1 有配置后不再读取，仅作回落） | — | 路由规则 + @ 人映射（JSON 字符串）。D1 `config` 表有行时不再读取；只在 D1 还没有配置时回落使用。5.1 kB 上限**已不再受限（存 D1）**，见 3.3 |
+| `ADMIN_TOKEN` | secret | 用管理 API / 管理页时必填 | — | 管理 API（`/api/*`）和管理页 `/` 的 Bearer token；没配时所有 `/api/*` 回 `503 {"error":"admin_token_not_configured"}` |
 | `FEISHU_APP_ID` | secret | 用飞书时必填 | — | 飞书自建应用 App ID |
 | `FEISHU_APP_SECRET` | secret | 用飞书时必填 | — | 飞书自建应用 App Secret |
 | `TELEGRAM_BOT_TOKEN` | secret | 用 Telegram 时必填 | — | Telegram bot token |
@@ -73,7 +75,8 @@ npx wrangler d1 migrations apply notify-router --remote
 
 ```bash
 npx wrangler secret put GITHUB_WEBHOOK_SECRET   # 交互式粘贴，和 GitHub webhook 里的 Secret 保持一致
-npx wrangler secret put ROUTES_JSON             # 交互式粘贴规则 JSON
+npx wrangler secret put ROUTES_JSON             # 交互式粘贴规则 JSON（D1 有配置后不再读取）
+npx wrangler secret put ADMIN_TOKEN             # 管理 API / 管理页 token，建议 openssl rand -hex 32
 npx wrangler secret put FEISHU_APP_ID
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
@@ -92,9 +95,11 @@ npx wrangler secret put WEBHOOK_HMAC_SECRET     # 可选
 npx wrangler secret list
 ```
 
-### 3.3 `ROUTES_JSON` 的 5.1 kB 上限
+### 3.3 `ROUTES_JSON` 的 5.1 kB 上限（已不再受限 —— 配置存 D1）
 
-Cloudflare 对单条 secret / variable 有 **5.1 kB** 的大小上限，超了会报错 `code: 10054`（`Text binding 'ROUTES_JSON' is too large … exceeds the limit of 5.1 kB`）。所以：
+> **现状**：路由规则和 @ 人映射现在存在 D1 的 `config` 表（迁移 `0003_config.sql`），每次保存还会追加版本历史到 `config_revisions`。规则存 D1 后**不再受单条 secret 的 5.1 kB 上限约束**；`ROUTES_JSON` 只在 D1 还没有配置行时作为回落使用。下面这段只在你仍用 `ROUTES_JSON` 回落时（或从零部署还没导配置时）适用。
+
+Cloudflare 对单条 secret / variable 有 **5.1 kB** 的大小上限，超了会报错 `code: 10054`（`Text binding 'ROUTES_JSON' is too large … exceeds the limit of 5.1 kB`）。如果暂时还要用 `ROUTES_JSON` 回落：
 
 - **压成单行 JSON** 再写入，去掉缩进和换行：
 
@@ -106,9 +111,59 @@ Cloudflare 对单条 secret / variable 有 **5.1 kB** 的大小上限，超了�
 
 - 规则多到单行也超过 5.1 kB 时，精简规则（合并 `action` / `filters` 列表、减少重复规则、删掉不需要的 `name` 字段），或者拆成多个 Worker 实例各管一部分仓库。
 
-`routes.example.json` 只是模板（假 ID，运行时不会加载）。规则语法见 [usage.md](usage.md#2-routes_json-完整-schema)。
+`routes.example.json` 只是模板（假 ID，运行时不会加载）。规则语法见 [usage.md](usage.md#2-配置-schema-d1-config-表--routes_json-回落)。
 
-### 3.4 设置 `OUTBOX_MAX_ATTEMPTS`（可选 var）
+### 3.4 把现有 `ROUTES_JSON` 导进 D1
+
+部署好带 `0003` 迁移的版本、配好 `ADMIN_TOKEN` 后，把现有规则导进 D1（之后 `ROUTES_JSON` 不再被读取，仅留作回落）：
+
+```bash
+HOST='https://notify-router.example.workers.dev'
+ADMIN_TOKEN='替换成你的 ADMIN_TOKEN'
+
+curl -sS -X PUT "$HOST/api/config" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{
+    "note": "从 ROUTES_JSON 导入",
+    "config": {
+      "mentions": {
+        "logins": {
+          "octocat": { "feishu": "ou_00000000000000000000000000000000", "telegram": "octocat_demo" }
+        },
+        "default": {
+          "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
+          "telegram": ["oncall_demo"]
+        }
+      },
+      "routes": [
+        {
+          "name": "PR ready for review → Feishu",
+          "match": {
+            "repo": ["example-org/*"],
+            "event": ["pull_request"],
+            "action": ["opened", "ready_for_review"],
+            "filters": { "draft": false, "branch": "main" }
+          },
+          "mention": ["author", "reviewer"],
+          "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+        }
+      ]
+    }
+  }'
+# 期望：{"ok":true,"updated_at":"2026-01-01T00:00:00.000Z","routes":1}
+```
+
+校验通过会返回 `200 {"ok":true,"updated_at":"…","routes":<条数>}`，同时写入 `config` 与一条 `config_revisions`；配置非法会返回 `400 {"error":"invalid_config","message":"…"}`（带字段路径）且不落库。确认生效：
+
+```bash
+curl -sS "$HOST/api/config" -H "Authorization: Bearer $ADMIN_TOKEN"
+# source 应为 "d1"
+```
+
+也可以直接打开管理页 `$HOST/`（填同一个 token），在页面里加载、编辑 JSON、保存、看历史版本。
+
+### 3.5 设置 `OUTBOX_MAX_ATTEMPTS`（可选 var）
 
 默认 5，一般不用动。要改的话在 `wrangler.toml` 加：
 
@@ -130,6 +185,7 @@ npx wrangler deploy
 - `name = "notify-router"`、`main = "src/index.ts"`、`compatibility_date = "2026-12-01"`
 - `workers_dev = true` → 部署后拿到 `https://notify-router.<你的子域>.workers.dev`
 - `[triggers] crons = ["*/5 * * * *"]` → 每 5 分钟触发一次 `scheduled()` 重试 outbox
+- `[assets] directory = "./web"`、`binding = "ASSETS"` → 管理页 `/` 从 `web/index.html` 托管（不设 `not_found_handling`，避免吞掉 `/gh` 的 404）
 - `[observability] enabled = true` → Workers Logs
 
 想用自己的域名，在控制台 Worker → Settings → Domains & Routes 绑定即可，webhook 的 Payload URL 换成你的域名。
@@ -153,7 +209,7 @@ npm run deploy:dry-run # wrangler deploy --dry-run --outdir .wrangler-dry
 
 ## 5. GitHub 侧配置
 
-Payload URL 统一是 `https://<你的 Worker 域名>/gh`（不是 `/`，根路径回 404）。`Content type` 必须选 `application/json`（Worker 对**原始 body 字节**验签，`application/x-www-form-urlencoded` 会验签失败）。Secret 填和 Worker 的 `GITHUB_WEBHOOK_SECRET` **完全相同**的值。
+Payload URL 统一是 `https://<你的 Worker 域名>/gh`（不是 `/`，根路径 `/` 是管理页）。`Content type` 必须选 `application/json`（Worker 对**原始 body 字节**验签，`application/x-www-form-urlencoded` 会验签失败）。Secret 填和 Worker 的 `GITHUB_WEBHOOK_SECRET` **完全相同**的值。
 
 ### 5.1 仓库级 webhook（单个仓库）
 
@@ -179,6 +235,10 @@ GitHub 保存后立刻发一个 `ping`，Worker 回 `200 {"status":"pong"}`（`p
 ## 6. 部署后验证清单
 
 按顺序做，全部通过再算部署完成。
+
+### 6.0 管理页
+
+打开 `https://<host>/` 应看到中文管理页；填 `ADMIN_TOKEN` 后点「加载配置」应显示当前规则摘要（刚部署、D1 还没导配置时来源显示 `secret 回落（ROUTES_JSON）`，按 [3.4](#34-把现有-routes_json-导进-d1) 导入后显示 D1）。
 
 ### 6.1 健康检查
 
@@ -268,7 +328,7 @@ npx wrangler d1 migrations apply notify-router --remote   # 有新迁移才会�
 npx wrangler deploy
 ```
 
-`npm ci` 按 `package-lock.json` 装依赖。迁移是追加式的（`0001` → `0002`），重复执行 `migrations apply` 只会应用还没应用过的文件。
+`npm ci` 按 `package-lock.json` 装依赖。迁移是追加式的（`0001` → `0002` → `0003`），重复执行 `migrations apply` 只会应用还没应用过的文件。
 
 ### 7.2 查看与回滚
 
@@ -295,7 +355,7 @@ npx wrangler rollback                  # 不带参数时自动选上一个稳定
 
 ### 8.2 secret 太大（5.1 kB，错误 10054）
 
-`wrangler secret put ROUTES_JSON` 或 `wrangler deploy` 报 `code: 10054` / `exceeds the limit of 5.1 kB`。把 JSON 压成单行（`jq -c .`）并精简规则，见 [3.3](#33-routes_json-的-51-kb-上限)。
+`wrangler secret put ROUTES_JSON` 或 `wrangler deploy` 报 `code: 10054` / `exceeds the limit of 5.1 kB`。这是 `ROUTES_JSON` 回落路径的限制；把配置导进 D1 后就不再受限（见 [3.4](#34-把现有-routes_json-导进-d1)）。如果还要用回落，把 JSON 压成单行（`jq -c .`）并精简规则，见 [3.3](#33-routes_json-的-51-kb-上限已不再受限--配置存-d1)。
 
 ### 8.3 `outbox` 行 `dead`
 
@@ -351,7 +411,12 @@ npx wrangler d1 execute notify-router --remote \
 | `400 {"error":"missing_event"}` | 缺 `X-GitHub-Event` 头 |
 | `400 {"error":"missing_delivery"}` | 缺 `X-GitHub-Delivery` 头 |
 | `400 {"error":"invalid_json"}` | body 不是合法 JSON |
-| `404 {"error":"not_found"}` | 路径或方法不对（只有 `POST /gh`、`GET /health`） |
+| `404 {"error":"not_found"}` | 路径或方法不对（`POST /gh`、`GET /health`、`/api/*` 由 Worker 处理，其余交给 `ASSETS` 静态资源） |
+| `503 {"error":"admin_token_not_configured"}` | 没配 `ADMIN_TOKEN`，所有 `/api/*` 都回这个 |
+| `401 {"error":"unauthorized"}` | 管理 API 缺 `Authorization: Bearer <ADMIN_TOKEN>` 或 token 不对 |
+| `400 {"error":"invalid_config","message":"…"}` | `PUT /api/config` 的 `config` 没通过校验（`message` 带字段路径），没有落库 |
+| `400 {"error":"invalid_body"}` | `PUT /api/config` 的 body 不是合法 JSON / 不是对象 / 缺 `config` |
+| `400 {"error":"invalid_limit"}` | `GET /api/revisions` 的 `limit` 不是 1–100 的整数 |
 | `500 {"error":"webhook_secret_not_configured"}` | 没配 `GITHUB_WEBHOOK_SECRET` |
 | `500 {"error":"storage_unavailable"}` | D1 写 `deliveries` 失败（binding 错、库被删、配额） |
-| 200 `accepted` 但没通知 | 规则没命中；或 `ROUTES_JSON` 非法（日志里有 `notify-router: delivery processing failed` + `invalid ROUTES_JSON: …` 带字段路径）；或渠道发送失败留在 outbox（见 8.3） |
+| 200 `accepted` 但没通知 | 规则没命中；或配置非法（D1 行或 `ROUTES_JSON` 没通过校验，日志里有 `notify-router: delivery processing failed` + `invalid config: …` / `invalid ROUTES_JSON: …` 带字段路径）；或渠道发送失败留在 outbox（见 8.3） |

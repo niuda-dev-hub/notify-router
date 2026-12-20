@@ -1,5 +1,5 @@
 /**
- * Rule configuration parsing & validation (ROUTES_JSON secret).
+ * Rule configuration parsing & validation (D1 `config` table, falling back to the ROUTES_JSON secret).
  */
 import type { ChannelType } from "./types";
 import { CHANNEL_TYPES } from "./types";
@@ -52,6 +52,8 @@ export interface RouterConfig {
   mentions?: MentionsConfig;
 }
 
+type Fail = (msg: string) => never;
+
 function toArray(value: unknown): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value === "string") return [value];
@@ -62,16 +64,12 @@ function toArray(value: unknown): string[] | undefined {
   return undefined;
 }
 
-function fail(msg: string): never {
-  throw new Error(`invalid ROUTES_JSON: ${msg}`);
-}
-
 /**
  * Parse a list-valued filter (conclusion / branch / reviewState / changedLabel):
  * must be a non-empty string or a non-empty array of non-empty strings.
  * Returns trimmed values; matching normalizes case.
  */
-function toFilterList(value: unknown, where: string, key: string): string[] {
+function toFilterList(value: unknown, where: string, key: string, fail: Fail): string[] {
   const path = `${where}.match.filters.${key}`;
   let list: unknown[];
   if (typeof value === "string") {
@@ -97,15 +95,8 @@ function toFilterList(value: unknown, where: string, key: string): string[] {
   return out;
 }
 
-/** Parse & validate the ROUTES_JSON secret. Throws a descriptive Error on bad input. */
-export function parseConfig(raw: string | undefined | null): RouterConfig {
-  if (!raw || !raw.trim()) fail("ROUTES_JSON is empty");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    fail(`not valid JSON (${(err as Error).message})`);
-  }
+/** Shared validation body. `fail` decides the error message prefix. */
+function validateConfig(parsed: unknown, fail: Fail): RouterConfig {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("top level must be an object");
 
   const obj = parsed as Record<string, unknown>;
@@ -140,17 +131,17 @@ export function parseConfig(raw: string | undefined | null): RouterConfig {
         }
       }
       filters = {};
-      if (f.conclusion !== undefined) filters.conclusion = toFilterList(f.conclusion, where, "conclusion");
-      if (f.branch !== undefined) filters.branch = toFilterList(f.branch, where, "branch");
+      if (f.conclusion !== undefined) filters.conclusion = toFilterList(f.conclusion, where, "conclusion", fail);
+      if (f.branch !== undefined) filters.branch = toFilterList(f.branch, where, "branch", fail);
       if (f.draft !== undefined) {
         if (typeof f.draft !== "boolean") fail(`${where}.match.filters.draft must be a boolean`);
         filters.draft = f.draft;
       }
       if (f.reviewState !== undefined) {
-        filters.reviewState = toFilterList(f.reviewState, where, "reviewState");
+        filters.reviewState = toFilterList(f.reviewState, where, "reviewState", fail);
       }
       if (f.changedLabel !== undefined) {
-        filters.changedLabel = toFilterList(f.changedLabel, where, "changedLabel");
+        filters.changedLabel = toFilterList(f.changedLabel, where, "changedLabel", fail);
       }
 
       // Reject filters that can never match the configured events/actions.
@@ -215,4 +206,40 @@ export function parseConfig(raw: string | undefined | null): RouterConfig {
   }
 
   return { routes, mentions };
+}
+
+/**
+ * Validate an already-parsed configuration object (used for D1 rows and the admin API).
+ * Throws `Error("invalid config: <field path> …")` on bad input.
+ */
+export function parseConfigObject(value: unknown): RouterConfig {
+  const fail: Fail = (msg) => {
+    throw new Error(`invalid config: ${msg}`);
+  };
+  return validateConfig(value, fail);
+}
+
+function failRoutes(msg: string): never {
+  throw new Error(`invalid ROUTES_JSON: ${msg}`);
+}
+
+/**
+ * Parse & validate the ROUTES_JSON secret.
+ * Keeps the historical `invalid ROUTES_JSON: ` prefix (tests and logs depend on it).
+ */
+export function parseConfig(raw: string | undefined | null): RouterConfig {
+  if (!raw || !raw.trim()) failRoutes("ROUTES_JSON is empty");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    failRoutes(`not valid JSON (${(err as Error).message})`);
+  }
+  try {
+    return parseConfigObject(parsed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const prefix = "invalid config: ";
+    failRoutes(msg.startsWith(prefix) ? msg.slice(prefix.length) : msg);
+  }
 }
