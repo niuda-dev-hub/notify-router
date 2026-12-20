@@ -1,0 +1,533 @@
+简体中文 | [English](usage.en.md)
+
+# 使用指南
+
+本文讲怎么配规则、怎么用 @ 人、飞书话题锚定怎么工作、HTTP API 和 D1 表结构，以及怎么查 outbox 排障。从零部署见 [deploy.md](deploy.md)；总览见 [README.md](../README.md)。
+
+文中所有 ID、域名都是假的（`oc_000…`、`ou_000…`、`https://example.com/…`）。
+
+## 1. 概念与生命周期
+
+一次 GitHub 投递在 Worker 里走这条链：
+
+```
+GitHub POST /gh
+  │
+  ├─ 验签：X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(GITHUB_WEBHOOK_SECRET, 原始 body 字节)
+  │    失败 → 401 {"error":"invalid_signature"}，什么都不写
+  │
+  ├─ ping → 200 {"status":"pong"}（不碰数据库，不需要 ROUTES_JSON）
+  │
+  ├─ 去重：X-GitHub-Delivery INSERT OR IGNORE 进 deliveries
+  │    已存在 → 200 {"status":"duplicate"}，不做别的
+  │
+  ├─ 立刻回 200 {"status":"accepted","delivery_id":"…"}
+  │
+  └─ ctx.waitUntil() 里（响应已返回）：
+       解析 ROUTES_JSON → 按规则匹配（repo / event / action / filters）
+       → 每条命中的规则 × 每个渠道：解析 @ 人 → 渲染消息
+       → 写 outbox（status=pending, attempts=0）→ 立刻尝试发送一次
+           成功 → outbox: sent, attempts=1
+           失败 → outbox: failed, attempts=1, next_attempt_at = now + 退避
+
+cron scheduled()（*/5 * * * *）
+  → 取最多 100 条到期行（status IN (pending, failed) AND next_attempt_at <= now）
+  → 逐条重试
+       成功 → sent
+       失败且 attempts < OUTBOX_MAX_ATTEMPTS → failed + 退避
+       失败且 attempts >= OUTBOX_MAX_ATTEMPTS → dead（保留供排查，不再重试）
+```
+
+几个要点：
+
+- **验签用的是原始 body 字节**，不是解析后的 JSON 再序列化。
+- **去重键是 `X-GitHub-Delivery`**。GitHub 重发（Redeliver）时该头与原投递相同，所以重发不会造成重复通知。
+- **规则匹配失败（没命中）** 不算错误：`deliveries` 有记录，`outbox` 为空，日志无异常。
+- **`ROUTES_JSON` 非法** 时 `processDelivery` 抛错，Worker 在 `waitUntil` 里捕获并打日志 `notify-router: delivery processing failed` + `invalid ROUTES_JSON: <字段路径>`；投递已经存进 `deliveries` 供排查，不会静默丢。
+- **消息在写 outbox 时就渲染定型**（含解析好的 @ 人），所以重试发出去的内容和首发完全一致。
+- **`pending` 残留**（`waitUntil` 被中断）也会被 cron 捡起来重试。
+
+## 2. `ROUTES_JSON` 完整 schema
+
+规则只存在 `ROUTES_JSON` 这个 secret 里（单条 secret 5.1 kB 上限，见 [deploy.md](deploy.md#33-routes_json-的-51-kb-上限)）。`routes.example.json` 是假 ID 模板，运行时不会加载。
+
+```json
+{
+  "mentions": {
+    "logins": {
+      "octocat": { "feishu": "ou_00000000000000000000000000000000", "telegram": "octocat_demo" }
+    },
+    "default": {
+      "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
+      "telegram": ["oncall_demo"]
+    }
+  },
+  "routes": [
+    {
+      "name": "PR ready for review → Feishu",
+      "match": {
+        "repo": ["example-org/*"],
+        "event": ["pull_request"],
+        "action": ["opened", "ready_for_review"],
+        "filters": { "draft": false, "branch": "main" }
+      },
+      "mention": ["author", "reviewer"],
+      "channels": [
+        { "type": "feishu", "target": "oc_00000000000000000000000000000000" },
+        { "type": "telegram", "target": "-1000000000000" },
+        { "type": "webhook", "target": "https://example.com/hooks/notify-router" }
+      ]
+    }
+  ]
+}
+```
+
+### 2.1 顶层字段
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `routes` | array | 是 | 非空。按顺序求值，**每条命中的规则都会触发**（不是首个命中就停）。 |
+| `routes[].name` | string | 否 | 标识用的标签，解析时保留；目前不参与匹配、不影响发送、不写入日志。 |
+| `routes[].match` | object | 是 | 匹配条件，见 2.2。 |
+| `routes[].mention` | string \| string[] | 否 | @ 人规格，见第 4 节。省略则不 @ 任何人。 |
+| `routes[].channels` | array | 是 | 非空。每项 `{ "type": "feishu" \| "telegram" \| "webhook", "target": "<非空字符串>" }`。 |
+| `mentions` | object | 否 | `logins` 与 `default` 映射，见第 4 节。 |
+
+### 2.2 `match`
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `repo` | string \| string[] | 是 | 非空。`owner/name`（精确）、`owner/*`（前缀）、`*`（任意）。取自 `payload.repository.full_name`。 |
+| `event` | string \| string[] | 是 | 非空。`X-GitHub-Event` 的事件名：`pull_request`、`issues`、`workflow_run`、`push`、`release`、`issue_comment`、`pull_request_review` 等。精确匹配（区分大小写）。 |
+| `action` | string \| string[] | 否 | 匹配 `payload.action`；省略表示任意 action。 |
+| `filters` | object | 否 | 额外过滤，只接受 5 个键，见 2.3。 |
+
+### 2.3 `filters`（五个键）
+
+| 键 | 类型 | 取值来源 | 适用事件 | 动作限制 | 大小写 / 归一化 |
+| --- | --- | --- | --- | --- | --- |
+| `conclusion` | string \| string[] | `workflow_run.conclusion`，否则 `check_run.conclusion` | 任意（通常 `workflow_run`） | 无 | 精确匹配（区分大小写）。缺 conclusion 的载荷**永不命中** |
+| `branch` | string \| string[] | 见下 | 任意 | 无 | 精确匹配，支持 `*` 和 `prefix/*`。取不到分支**永不命中** |
+| `draft` | boolean | `pull_request.draft` | 任意（通常 `pull_request`） | 无 | 严格布尔相等；`draft` 缺失（`undefined`）**永不命中** |
+| `reviewState` | string \| string[] | `payload.review.state` | 规则的 `event` 必须包含 `pull_request_review` | 无 | 忽略大小写、两侧去空白；缺失 / 空白 / 非字符串**永不命中**；不做枚举白名单（`approved`、`changes_requested`、`commented`、`dismissed` 等任意值都按字面比） |
+| `changedLabel` | string \| string[] | `payload.label.name`（**只看本次变更的标签**，不扫描 `issue.labels` / `pull_request.labels`） | 规则的 `event` 必须包含 `issues` 或 `pull_request` | 规则写了 `action` 时，其中必须至少包含 `labeled` 或 `unlabeled` | 忽略大小写、两侧去空白；`label.name` 缺失 / 空白 / 非字符串**永不命中** |
+
+`branch` 的取值规则（`eventBranch`）：
+
+1. 有 `pull_request.base.ref` → 用它（PR 事件比的是**目标分支**，不是源分支）；
+2. 否则有 `ref` → 去掉 `refs/heads/` 前缀（`push` 事件）；
+3. 否则有 `workflow_run.head_branch` → 用它；
+4. 都没有 → `undefined`，带 `branch` 过滤的规则不命中。
+
+列表过滤通用规则：
+
+- 列表可以写成单个非空字符串或非空字符串数组；**数组内是 OR，不同过滤器之间是 AND**。
+- 空数组、空字符串、全空白字符串、非字符串元素在解析期直接报错（带字段路径），避免「写错的过滤器悄悄变成无条件匹配」。
+- 运行期如果列表为空（只可能来自绕过解析器的直接调用），一律视为不命中，绝不当通配符。
+
+`changedLabel` 的两个额外运行期规则（与解析期校验对应）：
+
+- 只有 `action` 是 `labeled` 或 `unlabeled` 才会匹配；`opened`、`closed` 等即使载荷里带 `label` 或 `issue.labels` 也不命中。
+- `unlabeled` **只有规则在 `match.action` 里显式列出 `unlabeled` 时才匹配**；只写 `["labeled"]` 的规则不会被取消标签触发。没写 `action` 时，`labeled` 可以命中、`unlabeled` 不命中。
+
+### 2.4 严格校验与报错
+
+`parseConfig` 对任何非法输入都抛 `Error("invalid ROUTES_JSON: …")`，消息里带字段路径：
+
+| 情况 | 报错示例 |
+| --- | --- |
+| `ROUTES_JSON` 空 | `invalid ROUTES_JSON: ROUTES_JSON is empty` |
+| 不是合法 JSON / 顶层不是对象 / 缺 `routes` | `… not valid JSON (…)` / `… top level must be an object` / `… \`routes\` must be an array` |
+| `match` 不是对象、`repo` / `event` 为空 | `routes[0].match must be an object`、`routes[0].match.repo must be a non-empty string or string[]` |
+| `filters` 里出现未知键 | `routes[1].match.filters.review_states is not a recognized filter (allowed: conclusion, branch, draft, reviewState, changedLabel)` |
+| 列表过滤器为空数组 / 空串 / 空白 / 非字符串 | `routes[0].match.filters.changedLabel must not be an empty array`、`routes[0].match.filters.changedLabel[1] must not be empty or blank` |
+| `draft` 不是布尔 | `routes[0].match.filters.draft must be a boolean` |
+| `reviewState` 用在没监听 `pull_request_review` 的规则上 | `routes[1].match.filters.reviewState requires match.event to include pull_request_review` |
+| `changedLabel` 用在没监听 `issues` / `pull_request` 的规则上 | `routes[0].match.filters.changedLabel requires match.event to include issues or pull_request` |
+| `changedLabel` 配了不可能出现 `labeled`/`unlabeled` 的 `action` 列表 | `routes[0].match.filters.changedLabel requires match.action to include labeled or unlabeled` |
+| `channels` 为空 / 渠道类型不认识 / `target` 为空 | `routes[0].channels must be a non-empty array`、`routes[0].channels[0].type must be one of feishu, telegram, webhook` |
+| `mention` 不是字符串或字符串数组 | `routes[0].mention must be a string or string[]` |
+
+注意 `reviewState` / `changedLabel` 的解析期校验是看规则的 `event` 列表**是否包含**适用事件；规则可以同时监听多个事件（例如 `event: ["issues", "pull_request"]` + `changedLabel`），运行期只有适用事件才会命中。
+
+## 3. 场景配方
+
+以下片段都可以直接放进 `routes` 数组（ID 换成自己的，`repo` 换成自己的组织/仓库）。完整可解析示例见 [routes.example.json](../routes.example.json)。
+
+### 3.1 PR opened / ready_for_review（非草稿、目标 main）
+
+```json
+{
+  "name": "PR ready for review → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["pull_request"],
+    "action": ["opened", "ready_for_review", "reopened"],
+    "filters": { "draft": false, "branch": "main" }
+  },
+  "mention": ["author", "reviewer"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+}
+```
+
+`ready_for_review` 会开一个新话题（见第 5 节）；`opened` 走常规话题锚定。
+
+### 3.2 CI 失败（workflow_run）
+
+```json
+{
+  "name": "CI failures on main → Telegram + webhook",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["workflow_run"],
+    "action": ["completed"],
+    "filters": { "conclusion": ["failure", "timed_out"], "branch": "main" }
+  },
+  "mention": ["actor", "octocat"],
+  "channels": [
+    { "type": "telegram", "target": "-1000000000000" },
+    { "type": "webhook", "target": "https://example.com/hooks/notify-router" }
+  ]
+}
+```
+
+`conclusion` 为 `failure` 或 `timed_out` 的完成事件会开新话题（见第 5 节）。
+
+### 3.3 issue 标签变化
+
+```json
+{
+  "name": "Issue label changed to ready/blocked → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["issues"],
+    "action": ["labeled", "unlabeled"],
+    "filters": { "changedLabel": ["ready", "blocked"] }
+  },
+  "mention": ["assignee"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000001" }]
+}
+```
+
+只看本次加的/去掉的标签名；issue 上原本就挂着的 `ready` 不会被别的标签事件带出来。只关心「加上」就写 `"action": ["labeled"]`。
+
+### 3.4 PR 审核通过 / 撤销
+
+```json
+{
+  "name": "PR review approved → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["pull_request_review"],
+    "action": ["submitted"],
+    "filters": { "reviewState": ["approved"], "branch": "main" }
+  },
+  "mention": ["reviewer", "author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+},
+{
+  "name": "PR review dismissed (approval revoked) → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["pull_request_review"],
+    "action": ["dismissed"]
+  },
+  "mention": ["author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+}
+```
+
+- 想同时收 `changes_requested`，写 `"reviewState": ["approved", "changes_requested"]`。
+- 撤销的规则用 `action: ["dismissed"]` 就够了；渲染层把 `action === "dismissed"` 或 `review.state === "dismissed"` 都当作审核被撤销（想更严可以再加 `"filters": { "reviewState": "dismissed" }`）。
+- `dismissed` 事件会开新话题并标 `needsAction`（见第 5 节）。
+
+审核消息的渲染内容（`src/render.ts`）：
+
+- 标题：`Review <state> on PR #<n>: <title>`；撤销时是 `Review dismissed on PR #<n> — re-verify before acting: <title>`。
+- 行：`Repository`、`Reviewer`、`State`（`approved` / `changes_requested` / `commented` / `dismissed`）、`Commit`（`review.commit_id` 前 8 位，存在时）、`Next` 或 `Action`（提示去 GitHub 核对当前 head、独立性和 CI）。
+- 当 `review.commit_id` 与 `pull_request.head.sha` 不一致时多一行 `Version mismatch: reviewed <8位>, PR head is <8位> — re-check before acting`。
+- 消息**永远不会说 PR 可以合并**；审核正文/评论正文**不会被解析**成 @ 或结论。
+
+### 3.5 release
+
+```json
+{
+  "name": "Release published → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["release"],
+    "action": ["published"]
+  },
+  "mention": ["author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+}
+```
+
+### 3.6 push main
+
+```json
+{
+  "name": "Push to main → Telegram",
+  "match": {
+    "repo": ["example-org/example-repo"],
+    "event": ["push"],
+    "filters": { "branch": "main" }
+  },
+  "mention": ["actor"],
+  "channels": [{ "type": "telegram", "target": "-1000000000000" }]
+}
+```
+
+`push` 没有 `action`，所以 `action` 不要写。消息里有分支名、提交数、pusher、最后一条提交的首行。
+
+## 4. @ 人
+
+### 4.1 规则里的 `mention` 规格
+
+`routes[].mention` 是字符串或字符串数组，每项按以下规则展开成 GitHub login：
+
+| 规格 | 来源（按顺序取，全部收集） |
+| --- | --- |
+| `actor` | `payload.sender.login`，再 `payload.actor.login` |
+| `author` | `pull_request.user`、`issue.user`、`release.author`、`comment.user`、`review.user`、`discussion.user` 的 `login` |
+| `assignee` | `pull_request.assignee` 与 `pull_request.assignees[]`、`issue.assignee` 与 `issue.assignees[]` 的 `login` |
+| `reviewer` | `requested_reviewer.login`、`pull_request.requested_reviewers[].login`、`pull_request.review.user.login`、`review.user.login` |
+| 其它任意字符串 | 当作固定 GitHub login 字面使用（例如 `"octocat"`） |
+
+规格关键字大小写不敏感（`"Actor"` 等同 `"actor"`）；固定 login 按字面（trim 后）使用。展开结果按出现顺序去重。
+
+### 4.2 `mentions.logins` 映射
+
+```json
+"mentions": {
+  "logins": {
+    "octocat": {
+      "feishu": "ou_00000000000000000000000000000000",
+      "telegram": "octocat_demo"
+    },
+    "reviewer-demo": {
+      "feishu": [{ "id": "ou_00000000000000000000000000000001", "name": "Reviewer Demo" }],
+      "telegram": "-1001"
+    }
+  }
+}
+```
+
+- login 查表**大小写不敏感**（`Bob` 能命中 `bob`）。
+- 每个渠道的值可以是：单个字符串 id、单个 `{ "id": "…", "name": "…" }` 对象，或它们的数组。
+- 字符串形式的 id，显示名回落为 login 本身；对象形式不写 `name` 时也回落为 login。
+- 渠道含义：
+  - `feishu`：`id` 是 open_id（`ou_…`），渲染成 `post` 里的真实 `at` 元素 `{"tag":"at","user_id":"…","user_name":"…"}`。
+  - `telegram`：纯数字 id（可带负号，群/用户数字 id）渲染成 `<a href="tg://user?id=…">name</a>`；其它字符串渲染成 `@id`（开头的 `@` 会去掉）。
+  - `webhook`：以 `{id, name}` 原样进 JSON 的 `mentions` 数组。
+
+### 4.3 `mentions.default` 回落
+
+```json
+"mentions": {
+  "default": {
+    "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
+    "telegram": ["oncall_demo"]
+  }
+}
+```
+
+回落规则：
+
+- 规则没写 `mention`（或为空数组）→ **不 @ 任何人**，不回落。
+- 写了 `mention`，只要出现以下任一情况，就把该渠道的 `mentions.default` 追加到结果里（已解析出的照常保留）：
+  - 某个 login 在 `mentions.logins` 里没有该渠道的映射；
+  - 某个规格展开后一个人都没取到（例如 issue 没 assignee、PR 没 requested_reviewer）。
+- 最终结果按 `id` 去重，保持顺序。
+- 该渠道既没映射也没配 `default` → 该渠道最终无 @（不会报错）。
+
+## 5. 飞书话题锚定
+
+飞书消息按 **群（chat_id）× 仓库（repo）× 事件类型（threadKind）** 锚定：同一类型的事件回复在首条消息的话题下，不同类型各自独立。
+
+### 5.1 `threadKind` 规则（`src/render.ts` 的 `eventThreading`）
+
+| 事件 | `threadKind` | 说明 |
+| --- | --- | --- |
+| `pull_request` | `pull_request:<verb>` | `verb`：`closed` 时按 `pull_request.merged` 分成 `merged` / `closed`；其它取 `action`；没有 action 取 `updated` |
+| `issues` | `issues:<action>` | 无 action 时 `issues:updated` |
+| `workflow_run` | `workflow_run:<conclusion 或 status 或 updated>` | 优先 `workflow_run.conclusion`，否则 `workflow_run.status` |
+| `release` | `release:<action>` | 无 action 时 `release:updated` |
+| `issue_comment` | `issue_comment:<action>` | |
+| `pull_request_review` | `pull_request_review:<action>` | 无 action 时 `pull_request_review:updated` |
+| 其它 | `<event>:<action 或 updated>` | 如 `push:updated`、`watch:started` |
+
+`repo` 为空或 `threadKind` 为空的消息**不做锚定**（每次都是新消息）。
+
+### 5.2 锚定流程
+
+- 该 `(chat_id, repo, kind)` 还没有锚点 → 发一条普通新消息（`POST /im/v1/messages?receive_id_type=chat_id`），把返回的 `data.message_id` 写入 `thread_anchors`（`channel = "feishu"`、`target = chat_id`、`thread_key = <repo>#<threadKind>`）。
+- 已有锚点 → 发回复：`POST /open-apis/im/v1/messages/{root_message_id}/reply`，body `{ "msg_type": "post", "content": …, "reply_in_thread": true }`。在**话题群**里回复会落进根消息的话题；在**普通群**里表现为根消息下的线程回复。
+- 立即发送（`waitUntil`）和 `scheduled()` 重试走同一套逻辑，不需要额外配置或迁移。
+
+### 5.3 `needsAction`：每次开新话题
+
+以下事件消息带 `needsAction: true`，**永远发新的根消息、且完全不读/写/删 `thread_anchors`**：
+
+- `pull_request` 的 `ready_for_review`
+- `pull_request_review` 的 `dismissed`（审核被撤销）
+- `workflow_run` 的 `workflow_run.conclusion` 为 `failure` 或 `timed_out`（GitHub 只在完成后带 conclusion）
+
+（`workflow_run` 的 `success` 等其它结论仍按 `workflow_run:<conclusion>` 正常锚定。）
+
+### 5.4 锚点失效回落
+
+- 回复失败（根消息被撤回/删除等）→ 删除该锚点 → 发一条新的根消息 → 把新的 `message_id` 存为锚点（只回落一次）。如果这次新根消息也失败，错误向上抛，交给 outbox 重试。
+- 发送成功后锚点写入/删除失败只打日志、不抛错（避免发送成功却让 outbox 重试造成重复通知）。
+- 锚点查询失败（D1 报错）也按「无锚点」继续发新根消息。
+
+## 6. HTTP API
+
+| 方法 | 路径 | 响应 |
+| --- | --- | --- |
+| `POST` | `/gh` | `200 {"status":"accepted","delivery_id":"…"}`；`200 {"status":"duplicate","delivery_id":"…"}`；`200 {"status":"pong"}`（`ping`）；`401 {"error":"invalid_signature"}`；`400 {"error":"missing_event"}` / `{"error":"missing_delivery"}` / `{"error":"invalid_json"}`；`500 {"error":"webhook_secret_not_configured"}` / `{"error":"storage_unavailable"}` |
+| `GET` | `/health` | `200 {"ok":true,"service":"notify-router"}` |
+| 其它 | 任意 | `404 {"error":"not_found"}`（只处理 `POST /gh` 和 `GET /health`） |
+
+`POST /gh` 请求头：
+
+| 头 | 必需 | 说明 |
+| --- | --- | --- |
+| `X-Hub-Signature-256` | 是 | `sha256=<64 位 hex>`，HMAC-SHA256(GITHUB_WEBHOOK_SECRET, 原始 body 字节) |
+| `X-GitHub-Event` | 是 | 事件名；`ping` 直接回 pong |
+| `X-GitHub-Delivery` | 是（`ping` 除外） | 去重键 |
+
+响应均为 `Content-Type: application/json; charset=utf-8`。
+
+## 7. 渠道与通用 webhook 载荷
+
+| 渠道 | `target` | 格式 | @ 人 | 凭据 |
+| --- | --- | --- | --- | --- |
+| `feishu` | 飞书 `chat_id`（`oc_…`） | `post` 富文本，`content` 同时带 `zh_cn` 和 `en_us`（同一份内容） | 真实 `at` 元素 `{"tag":"at","user_id":"ou_…","user_name":"…"}` | `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
+| `telegram` | Telegram chat id（群 `-100…`） | `sendMessage`，`parse_mode: "HTML"`，`disable_web_page_preview: true`，超过 4000 字符截断 | 文本 id → `@username`，数字 id → `<a href="tg://user?id=…">` | `TELEGRAM_BOT_TOKEN` |
+| `webhook` | 任意 `https://` URL | `POST` JSON（见下） | JSON 里的 `mentions: [{id, name}]` | 无；可选 `WEBHOOK_HMAC_SECRET` |
+
+飞书细节：
+
+- `tenant_access_token` 从 `https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal` 获取，按 `app_id` 缓存在模块作用域，到期前 60 秒刷新。
+- 消息体是 `post`：第一行标题，然后逐行正文，然后 URL 链接（`a` 元素），最后一行 @ 人；`title` 字段也设为消息标题。
+- 发送失败（非 2xx 或 `code !== 0`）会抛错，交给 outbox 重试。
+
+Telegram 细节：标题加粗、正文逐行转义 HTML（`& < > "`），URL 单独一行；发送失败（非 2xx 或 `ok !== true`）抛错交给 outbox。
+
+### 7.1 通用 webhook 载荷
+
+```json
+{
+  "delivery_id": "…",
+  "event": "pull_request",
+  "action": "opened",
+  "repo": "example-org/example-repo",
+  "title": "PR #42 opened: Add retry backoff",
+  "text": "PR #42 opened: Add retry backoff\nEvent: pull_request.opened\nRepository: example-org/example-repo\n…",
+  "url": "https://github.com/example-org/example-repo/pull/42",
+  "mentions": [{ "id": "…", "name": "…" }]
+}
+```
+
+- `text` 是 `title` + 所有 `lines` 用 `\n` 连接。
+- `action` 没有时该字段省略（JSON 序列化会丢掉 `undefined`）；`url` 同理。
+- 请求头：
+  - `Content-Type: application/json; charset=utf-8`
+  - `User-Agent: notify-router/1.0`
+  - `X-Notify-Router-Event`：有 action 时为 `<event>.<action>`，否则 `<event>`
+  - `X-Notify-Router-Delivery`：delivery id
+  - `X-Notify-Router-Signature`：仅当配置了 `WEBHOOK_HMAC_SECRET`，值为 `sha256=<hex HMAC-SHA256(secret, 原始 body)>`
+- 下游返回非 2xx 时抛错（错误信息带状态码和响应体前 200 字符），交给 outbox 重试。
+
+## 8. D1 表结构
+
+`migrations/0001_init.sql`：
+
+- `deliveries`：`delivery_id`（PK）、`event`、`action`、`repo`、`payload`（原始载荷 JSON 字符串）、`received_at`。去重 + 审计。
+- `outbox`：`id`（自增 PK）、`delivery_id`、`channel`、`target`、`payload`（渲染好的 `NotifyMessage` JSON，含解析后的 mentions）、`status`、`attempts`、`last_error`、`next_attempt_at`、`created_at`。索引 `idx_outbox_due (status, next_attempt_at)`、`idx_outbox_delivery (delivery_id)`。
+
+`migrations/0002_thread_anchors.sql`：
+
+- `thread_anchors`：主键 `(channel, target, thread_key)`，`root_message_id`、`created_at`、`updated_at`。目前由飞书渠道使用（`channel = "feishu"`、`target = chat_id`、`thread_key = <repo>#<threadKind>`）。
+
+`outbox` 状态机：
+
+```
+pending ──发送成功──▶ sent
+   │
+   └─发送失败─▶ failed ──重试成功──▶ sent
+                  │
+                  └─attempts >= OUTBOX_MAX_ATTEMPTS──▶ dead
+```
+
+- `attempts` 统计每一次尝试（包括成功那次）；首发成功即 `attempts = 1`。
+- 失败退避：`60s × 2^(attempts-1)`，封顶 1 小时（60s、120s、240s、…）。
+- `scheduled()` 每 5 分钟（`crons = ["*/5 * * * *"]`）取最多 100 条到期行（`status IN ('pending','failed') AND next_attempt_at <= now`）重试；`waitUntil` 中断残留的 `pending` 行也会被捡起。
+- `dead` 行保留供排查，不再重试。
+- `OUTBOX_MAX_ATTEMPTS` 非正整数（或没设）时按 5 处理。
+
+## 9. 查 D1 排障
+
+命令模板（`--remote` 查线上库；本地开发用 `--local`）：
+
+```bash
+# 最近 10 条投递
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT delivery_id, event, action, repo, received_at FROM deliveries ORDER BY received_at DESC LIMIT 10"
+
+# 某次投递对应的 outbox 行
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT id, channel, target, status, attempts, last_error, next_attempt_at FROM outbox WHERE delivery_id = 'd-example' ORDER BY id"
+
+# 非 sent 的行（failed / pending / dead）
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT id, delivery_id, channel, target, status, attempts, last_error, next_attempt_at FROM outbox WHERE status != 'sent' ORDER BY id DESC LIMIT 20"
+
+# dead 行
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT id, delivery_id, channel, target, attempts, last_error, created_at FROM outbox WHERE status = 'dead' ORDER BY id DESC LIMIT 20"
+
+# 某个群的锚点
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT channel, target, thread_key, root_message_id, updated_at FROM thread_anchors WHERE target = 'oc_00000000000000000000000000000000'"
+```
+
+常见处理：
+
+- **`dead` 重试**：修好原因（凭据 / 下游 / chat id）后把行改回可重试状态，下一次 cron 会重试：
+
+  ```bash
+  npx wrangler d1 execute notify-router --remote \
+    --command "UPDATE outbox SET status = 'failed', attempts = 0, last_error = NULL, next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = 123"
+  ```
+
+- **立即重试而不等 cron**：`next_attempt_at` 改成过去时间（`strftime('%Y-%m-%dT%H:%M:%fZ','now')`），下一次 cron 触发时处理；`next_attempt_at` 用 UTC ISO 字符串（`YYYY-MM-DDTHH:MM:SS.sssZ`），与代码里的 `toISOString()` 同格式。
+- **清理**：`dead` 行或旧 `deliveries` 可以直接删（`DELETE FROM outbox WHERE status = 'dead' AND id = 123`），不影响其它行；`deliveries` 删了之后同 `X-GitHub-Delivery` 的重发会被当成新投递。
+- **重新发送某条投递**：GitHub 侧 Redeliver（同 `X-GitHub-Delivery`）会被去重忽略；要在本地重发，删掉 `deliveries` 里那一行再让 GitHub Redeliver，或用新的 `X-GitHub-Delivery` 重放请求。
+
+## 10. 加新渠道
+
+新增一个渠道 = **一个文件 + 一行注册**（外加类型声明）：
+
+1. 新建 `src/channels/<name>.ts`，导出一个工厂函数 `(env: Env) => Channel`：
+
+   ```ts
+   import type { Channel, Env, NotifyMessage } from "../types";
+
+   export function myChannel(env: Env): Channel {
+     return {
+       type: "my" as Channel["type"],
+       async send(target: string, message: NotifyMessage): Promise<void> {
+         // 用 env.<YOUR_CREDENTIAL> 调下游；非 2xx 或业务错误就 throw（交给 outbox 重试）
+       },
+     };
+   }
+   ```
+
+   `send(target, message)` 拿到的 `NotifyMessage` 有：`deliveryId`、`event`、`action`、`repo`、`title`、`lines`、`url`、`mentions`（已按该渠道解析好的 `{id, name}[]`）、`threadKind`、`needsAction`。
+2. 在 `src/channels/index.ts` 的 `FACTORIES` 里注册一行：`my: myChannel,`（`createChannels` 里也补一行，保持一致）。
+3. 在 `src/types.ts` 里把 `"my"` 加进 `ChannelType` 和 `CHANNEL_TYPES`（`ROUTES_JSON` 的 `channels[].type` 校验用的就是 `CHANNEL_TYPES`），并把该渠道的凭据字段加到 `Env` 接口。
+4. 凭据在部署时用 `npx wrangler secret put <NAME>` 配置（见 [deploy.md](deploy.md)）。
+
+不需要改路由、渲染、outbox 或迁移 —— 它们都是渠道无关的。
