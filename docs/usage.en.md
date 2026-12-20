@@ -17,7 +17,8 @@ One GitHub delivery travels through the Worker like this:
 ```
 GitHub POST /gh
   │
-  ├─ verify: X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(GITHUB_WEBHOOK_SECRET, raw body bytes)
+  ├─ verify: X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(webhook secret, raw body bytes)
+  │    webhook secret source: D1 settings `github_webhook_secret` → env `GITHUB_WEBHOOK_SECRET`
   │    fail → 401 {"error":"invalid_signature"}, nothing is written
   │
   ├─ ping → 200 {"status":"pong"} (no database access, ROUTES_JSON not needed)
@@ -476,9 +477,12 @@ normally under `workflow_run:<conclusion>`.)
 | `GET` | `/api/revisions?limit=20` | `200 {"revisions":[{"id","created_at","note","routes"}]}`, newest first; `limit` defaults to 20, max 100, invalid → `400 {"error":"invalid_limit"}` |
 | `GET` | `/api/revisions/{id}` | `200 {"id","created_at","note","config":{…}}`; missing → `404 {"error":"not_found"}` |
 | `PUT` | `/api/github/token` | body `{"token":"…"}`; validates with GitHub `/user` + `/user/repos?per_page=1` + `/user/orgs`: `200 {"ok":true,"login":"…","scopes":[…],"orgs":[…],"last4":"…"}` and stores the token in D1 `settings` (`github_token`); `400 {"error":"invalid_github_token","message":"…"}` (nothing stored); bad body → `400 {"error":"invalid_body"}` |
-| `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?"}`; when configured, re-checks GitHub `GET /user` in real time |
+| `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?","webhook_secret_configured?":true,"webhook_secret_last4?":"…"}`; when configured, re-checks GitHub `GET /user` in real time; when D1 holds `github_webhook_secret` the response also carries `webhook_secret_configured:true` and its last 4 chars (omitted when no D1 secret is stored; the env fallback is never exposed) |
+| `PUT` | `/api/github/webhook-secret` | body `{"secret":"…"}`; trimmed length must be ≥16, on success stores it in D1 `settings` (`github_webhook_secret`) and returns `200 {"ok":true,"secret_last4":"…"}`; too short / missing → `400 {"error":"invalid_webhook_secret","message":"…"}` (nothing stored); bad body → `400 {"error":"invalid_body"}` |
 | `GET` | `/api/github/repos` | uses the stored token on `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member` (max 3 pages), dedupes and sorts by `full_name` → `200 {"repos":[{"full_name","private","archived","description"}]}`; no token → `400 {"error":"github_token_not_configured"}` |
-| `GET` | `/api/feishu/chats` | exchanges `FEISHU_APP_ID` / `FEISHU_APP_SECRET` for a tenant token and calls `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`; failure or missing credentials → `200 {"chats":[],"error":"…"}` (the page falls back to typing a target) |
+| `GET` | `/api/feishu/chats` | credential source: **D1 settings (`feishu_app_id` / `feishu_app_secret`) first, then env (`FEISHU_APP_ID` / `FEISHU_APP_SECRET`)**; exchanges them for a tenant token and calls `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`; failure or missing credentials → `200 {"chats":[],"error":"…"}` (the page falls back to typing a target) |
+| `PUT` | `/api/feishu/credentials` | body `{"app_id":"cli_…","app_secret":"…"}`; validates live with the submitted credentials (tenant token bypassing the old cache, then `GET /open-apis/im/v1/chats?page_size=1`), on success stores them in D1 `settings` (`feishu_app_id` / `feishu_app_secret`) → `200 {"ok":true,"app_id":"cli_…","secret_last4":"…"}`; missing/blank fields or failed validation → `400 {"error":"invalid_feishu_credentials","message":"…"}` (nothing stored); bad body → `400 {"error":"invalid_body"}` |
+| `GET` | `/api/feishu/status` | unconfigured `200 {"configured":false,"valid":false}`; when configured (D1 or env fallback) re-checks the tenant token live: valid `{"configured":true,"valid":true,"app_id":"cli_…","secret_last4":"…"}`, invalid `{"configured":true,"valid":false,"app_id":"cli_…","secret_last4":"…","message":"…"}` |
 | `GET` | `/` | Admin page (Workers static assets, see 6.2) |
 | anything else | any | `404 {"error":"not_found"}` (`/gh`, `/health` and `/api/*` are handled by the Worker; everything else goes to `ASSETS`; without an `ASSETS` binding it is 404) |
 
@@ -486,7 +490,7 @@ normally under `workflow_run:<conclusion>`.)
 
 | Header | Required | Notes |
 | --- | --- | --- |
-| `X-Hub-Signature-256` | yes | `sha256=<64 hex>`, HMAC-SHA256(GITHUB_WEBHOOK_SECRET, raw body bytes) |
+| `X-Hub-Signature-256` | yes | `sha256=<64 hex>`, HMAC-SHA256(webhook secret, raw body bytes); the secret comes from D1 settings `github_webhook_secret`, falling back to env `GITHUB_WEBHOOK_SECRET` |
 | `X-GitHub-Event` | yes | Event name; `ping` answers pong |
 | `X-GitHub-Delivery` | yes (except `ping`) | Dedupe key |
 
@@ -542,10 +546,32 @@ otherwise re-checks GitHub `GET /user` live: valid →
 `{"repos":[{"full_name","private","archived","description"}]}`; no token →
 `400 {"error":"github_token_not_configured"}`.
 
-`GET /api/feishu/chats`: exchanges `FEISHU_APP_ID` / `FEISHU_APP_SECRET` for a
-tenant token and calls `/open-apis/im/v1/chats?page_size=100`, returning
-`200 {"chats":[{"chat_id","name"}]}`; missing credentials or a Feishu failure →
-`200 {"chats":[],"error":"…"}` (the page falls back to typing a target; no 500).
+`GET /api/feishu/chats`: credential source **D1 settings (`feishu_app_id` /
+`feishu_app_secret`) first, then env (`FEISHU_APP_ID` / `FEISHU_APP_SECRET`)**;
+exchanges them for a tenant token and calls `/open-apis/im/v1/chats?page_size=100`,
+returning `200 {"chats":[{"chat_id","name"}]}`; missing credentials or a Feishu
+failure → `200 {"chats":[],"error":"…"}` (the page falls back to typing a
+target; no 500).
+
+`PUT /api/feishu/credentials`: body `{"app_id":"cli_…","app_secret":"…"}`.
+
+- Missing / blank / non-string fields → `400 {"error":"invalid_feishu_credentials","message":"…"}`, nothing stored.
+- Validates live with the submitted credentials (exchanges a tenant token while bypassing and clearing the cached token for that app id, then calls `GET /open-apis/im/v1/chats?page_size=1`); any failure → `400 {"error":"invalid_feishu_credentials","message":"<Feishu message>"}` (an echoed secret is replaced with `***`), nothing stored.
+- Success → writes `feishu_app_id` and `feishu_app_secret` to D1 `settings` in one batch and returns `200 {"ok":true,"app_id":"cli_…","secret_last4":"…"}`; responses and logs never contain the plaintext secret.
+
+`GET /api/feishu/status`: same credential source as `chats` (D1 → env).
+Unconfigured → `{"configured":false,"valid":false}`; otherwise re-checks the
+tenant token live: valid → `{"configured":true,"valid":true,"app_id":"cli_…","secret_last4":"…"}`,
+invalid → `{"configured":true,"valid":false,"app_id":"cli_…","secret_last4":"…","message":"…"}`
+(still 200; an invalid check also clears the cached token for that app id).
+
+`PUT /api/github/webhook-secret`: body `{"secret":"…"}`.
+
+- Trimmed length < 16 (including a missing field) → `400 {"error":"invalid_webhook_secret","message":"…"}`, nothing stored.
+- Success → stores `github_webhook_secret` in D1 `settings`, returns `200 {"ok":true,"secret_last4":"…"}`.
+- Body not valid JSON / not an object / `secret` not a string → `400 {"error":"invalid_body"}`.
+
+`POST /gh` signature secret source order: **D1 settings `github_webhook_secret` → env `GITHUB_WEBHOOK_SECRET`**; neither set → still `500 {"error":"webhook_secret_not_configured"}`.
 
 ### 6.2 Admin page (`/`)
 
@@ -553,23 +579,37 @@ tenant token and calls `/open-apis/im/v1/chats?page_size=100`, returning
 CDN or external resources, works offline, Chinese UI):
 
 1. Enter the admin token (kept in `sessionStorage` only; retype after reopening)
-   and click "加载配置" → `GET /api/config`, showing the source and updated time.
+   and click "加载配置" → `GET /api/config`, showing the source and updated time;
+   `GET /api/github/status`, `GET /api/feishu/status` and `GET /api/feishu/chats`
+   are fetched automatically too.
 2. "GitHub 接入" card: enter a GitHub token and click "保存并验证" →
    `PUT /api/github/token`; when configured, `GET /api/github/status` shows
    "已连接 `<login>` · 权限 `<scopes>` · 可见 N 个仓库", invalid tokens turn red.
-3. Repository list from `GET /api/github/repos` (with search); tick repositories
+   Its "Webhook" sub-block shows a read-only Payload URL
+   (`location.origin + "/gh"`, with a copy button), a Webhook Secret password
+   field with a "生成" button (`crypto.getRandomValues`, 32 bytes hex) and a
+   "保存" button (`PUT /api/github/webhook-secret`); when configured the status
+   line shows "Webhook Secret 已配置 · 尾号 xxxx" and reminds you to use the same
+   value in GitHub repository Settings → Webhooks.
+3. "飞书接入" card: App ID field, App Secret password field and "保存并验证" →
+   `PUT /api/feishu/credentials`; the status line shows
+   "已连接 `<app_id>` · secret 尾号 xxxx" / unconfigured / red when invalid;
+   after a successful save `GET /api/feishu/chats` is re-fetched to refresh the
+   chat dropdown.
+4. Repository list from `GET /api/github/repos` (with search); tick repositories
    to subscribe → one card per repository is created.
-4. Repository card (one per repo, expandable): **notification types** (PR / Issue /
-   CI failure / Release checkboxes), **channels** (multiple: Feishu dropdown from
-   `GET /api/feishu/chats`, or type a chat_id if the list is unavailable; Telegram
-   chat id; webhook URL), **@ mentions** (toggle + `author` / `assignee` /
-   `reviewer` / fixed GitHub logins; fixed logins must already exist in
-   `config.mentions.logins`, otherwise saving warns), "应用到全部" (copies this
-   card's types / channels / mentions to all other cards in page state only),
-   and "取消订阅（移出卡片）" (remove card).
-5. "保存卡片配置" turns card state into `routes` and calls `PUT /api/config`
+5. Repository card (one per repo, expandable): **notification types** (PR / Issue /
+   CI failure / Release checkboxes), **channels** (multiple: new rows only offer
+   feishu, a dropdown from `GET /api/feishu/chats`, or type a chat_id if the list
+   is unavailable; existing telegram / webhook channels in saved configs are
+   shown and kept as-is and never dropped or rewritten), **@ mentions** (toggle +
+   `author` / `assignee` / `reviewer` / fixed GitHub logins; fixed logins must
+   already exist in `config.mentions.logins`, otherwise saving warns), "应用到全部"
+   (copies this card's types / channels / mentions to all other cards in page
+   state only), and "取消订阅（移出卡片）" (remove card).
+6. "保存卡片配置" turns card state into `routes` and calls `PUT /api/config`
    (still server-validated, revisioned, `updated_at`).
-6. Collapsible "高级模式" keeps the whole-config JSON editor
+7. Collapsible "高级模式" keeps the whole-config JSON editor
    (`mentions.logins` / `mentions.default` are still edited here) with
    "按 JSON 保存"; clicking a revision loads `GET /api/revisions/{id}` back
    into cards and the advanced JSON (fill only, never auto-saves).
@@ -590,7 +630,7 @@ only other paths reach `ASSETS.fetch`.
 
 | Channel | `target` | Format | Mentions | Credentials |
 | --- | --- | --- | --- | --- |
-| `feishu` | Feishu `chat_id` (`oc_…`) | `post` rich text; `content` carries both `zh_cn` and `en_us` (same body) | Real `at` elements `{"tag":"at","user_id":"ou_…","user_name":"…"}` | `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
+| `feishu` | Feishu `chat_id` (`oc_…`) | `post` rich text; `content` carries both `zh_cn` and `en_us` (same body) | Real `at` elements `{"tag":"at","user_id":"ou_…","user_name":"…"}` | D1 settings `feishu_app_id` / `feishu_app_secret`, falling back to `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
 | `telegram` | Telegram chat id (groups `-100…`) | `sendMessage`, `parse_mode: "HTML"`, `disable_web_page_preview: true`, truncated at 4000 chars | text id → `@username`, numeric id → `<a href="tg://user?id=…">` | `TELEGRAM_BOT_TOKEN` |
 | `webhook` | Any `https://` URL | `POST` JSON (see below) | `mentions: [{id, name}]` in the JSON body | none; optional `WEBHOOK_HMAC_SECRET` |
 
@@ -598,7 +638,9 @@ Feishu specifics:
 
 - `tenant_access_token` is fetched from
   `https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal`,
-  cached per `app_id` in module scope and refreshed 60 seconds before expiry.
+  cached per `app_id` + app-secret digest in module scope (so rotating the
+  secret for the same app id never reuses an old token) and refreshed 60
+  seconds before expiry. Sends resolve credentials from D1 settings first, then env.
 - The message body is a `post`: title row, one row per line, a URL link row
   (`a` element), and a mentions row last; the `title` field is also set to the
   message title.
@@ -667,7 +709,9 @@ line; a failed send (non-2xx or `ok !== true`) throws so the outbox retries.
 
 - `settings`: key-value table with `key` (TEXT primary key), `value` and
   `updated_at` (ISO timestamp). Currently holds `github_token` (GitHub access
-  token; responses only expose `last4`, never the plaintext token).
+  token), `github_webhook_secret` (`/gh` signature secret, env fallback) and
+  `feishu_app_id` / `feishu_app_secret` (Feishu app credentials, env fallback);
+  responses only expose `last4` / `secret_last4`, never the plaintext.
 
 Read order (`loadConfig`): D1 `config` has a row → use it (`source = "d1"`);
 no row → fall back to `env.ROUTES_JSON` (`source = "secret"`); neither →

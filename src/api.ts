@@ -14,7 +14,7 @@ import {
   loadConfig,
   type ConfigRevisionRow,
 } from "./config-store";
-import { getSetting, setSetting, GITHUB_TOKEN_KEY } from "./settings";
+import { getSetting, setSetting, setSettings, GITHUB_TOKEN_KEY, GITHUB_WEBHOOK_SECRET_KEY, FEISHU_APP_ID_KEY, FEISHU_APP_SECRET_KEY, resolveFeishuCredentials } from "./settings";
 import {
   GithubAuthError,
   checkGithubToken,
@@ -23,7 +23,7 @@ import {
   redactToken,
   validateGithubToken,
 } from "./github";
-import { getTenantToken } from "./channels/feishu";
+import { checkTenantToken, getTenantToken, verifyFeishuCredentials } from "./channels/feishu";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -179,18 +179,49 @@ async function putGithubToken(request: Request, env: Env): Promise<Response> {
 
 async function getGithubStatus(env: Env): Promise<Response> {
   const token = await getSetting(env, GITHUB_TOKEN_KEY);
-  if (!token) return json({ configured: false, valid: false }, 200);
+  const webhookSecret = await getSetting(env, GITHUB_WEBHOOK_SECRET_KEY);
+  // Webhook fields reflect the D1-stored secret only; omitted when none is stored
+  // (env fallback GITHUB_WEBHOOK_SECRET is never exposed).
+  const webhook = webhookSecret
+    ? { webhook_secret_configured: true, webhook_secret_last4: maskLast4(webhookSecret) }
+    : {};
+  if (!token) return json({ configured: false, valid: false, ...webhook }, 200);
   const last4 = maskLast4(token);
   try {
     const info = await checkGithubToken(token);
     return json(
-      { configured: true, valid: true, login: info.login, scopes: info.scopes, last4 },
+      { configured: true, valid: true, login: info.login, scopes: info.scopes, last4, ...webhook },
       200,
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return json({ configured: true, valid: false, last4, message: redactToken(message, token) }, 200);
+    return json({ configured: true, valid: false, last4, message: redactToken(message, token), ...webhook }, 200);
   }
+}
+
+async function putGithubWebhookSecret(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.text());
+  } catch {
+    return json({ error: "invalid_body" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json({ error: "invalid_body" }, 400);
+  }
+  const raw = (body as Record<string, unknown>).secret;
+  if (raw !== undefined && raw !== null && typeof raw !== "string") {
+    return json({ error: "invalid_body" }, 400);
+  }
+  const secret = typeof raw === "string" ? raw.trim() : "";
+  if (secret.length < 16) {
+    return json(
+      { error: "invalid_webhook_secret", message: "secret must be at least 16 characters" },
+      400,
+    );
+  }
+  await setSetting(env, GITHUB_WEBHOOK_SECRET_KEY, secret);
+  return json({ ok: true, secret_last4: maskLast4(secret) }, 200);
 }
 
 async function getGithubRepos(env: Env): Promise<Response> {
@@ -209,11 +240,11 @@ async function getGithubRepos(env: Env): Promise<Response> {
 }
 
 async function getFeishuChats(env: Env): Promise<Response> {
-  const appId = env.FEISHU_APP_ID;
-  const appSecret = env.FEISHU_APP_SECRET;
-  if (!appId || !appSecret) {
+  const creds = await resolveFeishuCredentials(env);
+  if (!creds) {
     return json({ chats: [], error: "feishu_app_not_configured" }, 200);
   }
+  const { appId, appSecret } = creds;
   try {
     const token = await getTenantToken(appId, appSecret);
     const res = await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=100", {
@@ -254,6 +285,63 @@ async function getFeishuChats(env: Env): Promise<Response> {
   }
 }
 
+async function putFeishuCredentials(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.text());
+  } catch {
+    return json({ error: "invalid_body" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json({ error: "invalid_body" }, 400);
+  }
+  const obj = body as Record<string, unknown>;
+  const appIdRaw = obj.app_id;
+  const appSecretRaw = obj.app_secret;
+  if (typeof appIdRaw !== "string" || typeof appSecretRaw !== "string") {
+    return json(
+      { error: "invalid_feishu_credentials", message: "app_id and app_secret are required" },
+      400,
+    );
+  }
+  const appId = appIdRaw.trim();
+  const appSecret = appSecretRaw.trim();
+  if (!appId || !appSecret) {
+    return json(
+      { error: "invalid_feishu_credentials", message: "app_id and app_secret are required" },
+      400,
+    );
+  }
+  try {
+    await verifyFeishuCredentials(appId, appSecret);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ error: "invalid_feishu_credentials", message: redactToken(message, appSecret) }, 400);
+  }
+  await setSettings(env, [
+    [FEISHU_APP_ID_KEY, appId],
+    [FEISHU_APP_SECRET_KEY, appSecret],
+  ]);
+  return json({ ok: true, app_id: appId, secret_last4: maskLast4(appSecret) }, 200);
+}
+
+async function getFeishuStatus(env: Env): Promise<Response> {
+  const creds = await resolveFeishuCredentials(env);
+  if (!creds) return json({ configured: false, valid: false }, 200);
+  const { appId, appSecret } = creds;
+  const secretLast4 = maskLast4(appSecret);
+  try {
+    await checkTenantToken(appId, appSecret);
+    return json({ configured: true, valid: true, app_id: appId, secret_last4: secretLast4 }, 200);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return json(
+      { configured: true, valid: false, app_id: appId, secret_last4: secretLast4, message: redactToken(message, appSecret) },
+      200,
+    );
+  }
+}
+
 /** Dispatch `/api/*`. Caller guarantees the pathname starts with `/api/`. */
 export async function handleApi(request: Request, env: Env): Promise<Response> {
   const denied = checkAuth(request, env);
@@ -276,12 +364,24 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     if (method === "GET") return getGithubStatus(env);
     return json({ error: "not_found" }, 404);
   }
+  if (path === "/api/github/webhook-secret") {
+    if (method === "PUT") return putGithubWebhookSecret(request, env);
+    return json({ error: "not_found" }, 404);
+  }
   if (path === "/api/github/repos") {
     if (method === "GET") return getGithubRepos(env);
     return json({ error: "not_found" }, 404);
   }
   if (path === "/api/feishu/chats") {
     if (method === "GET") return getFeishuChats(env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/feishu/credentials") {
+    if (method === "PUT") return putFeishuCredentials(request, env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/feishu/status") {
+    if (method === "GET") return getFeishuStatus(env);
     return json({ error: "not_found" }, 404);
   }
   if (path === "/api/revisions") {

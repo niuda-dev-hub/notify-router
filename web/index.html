@@ -166,10 +166,37 @@
     </div>
     <div id="github-status" class="msg"></div>
     <div id="github-msg" class="msg"></div>
+
+    <div class="section-title" style="margin-top:14px;">Webhook</div>
+    <div class="row">
+      <input id="webhook-url" type="text" readonly placeholder="加载页面后显示 Payload URL">
+      <button id="btn-copy-webhook-url" class="secondary small" type="button">复制</button>
+    </div>
+    <div class="hint">把上面的 Payload URL 填到 GitHub 仓库 Settings → Webhooks 的 Payload URL（Content type 选 application/json）。</div>
+    <div class="row" style="margin-top:8px;">
+      <input id="webhook-secret" type="password" placeholder="Webhook Secret（至少 16 个字符；保存后仅显示尾号）" autocomplete="off">
+      <button id="btn-gen-webhook" class="secondary" type="button">生成</button>
+      <button id="btn-save-webhook" type="button">保存</button>
+    </div>
+    <div id="webhook-status" class="msg"></div>
+    <div id="webhook-msg" class="msg"></div>
+    <div class="hint">GitHub 仓库 Settings → Webhooks 的 Secret 填同一个值；保存后立即用于 /gh 验签（D1 优先，未配置时回落 Worker env 的 GITHUB_WEBHOOK_SECRET）。</div>
   </div>
 
   <div class="card">
-    <h2>3. 仓库列表（勾选要订阅的仓库）</h2>
+    <h2>3. 飞书接入</h2>
+    <div class="row">
+      <input id="feishu-app-id" type="text" placeholder="飞书自建应用 App ID（cli_…）" autocomplete="off">
+      <input id="feishu-app-secret" type="password" placeholder="App Secret（保存后仅显示尾号）" autocomplete="off">
+      <button id="btn-save-feishu">保存并验证</button>
+    </div>
+    <div id="feishu-status" class="msg"></div>
+    <div id="feishu-msg" class="msg"></div>
+    <div class="hint">保存前会用这组凭据实时换 tenant token 并试列一次群；成功后存 D1 settings（feishu_app_id / feishu_app_secret），接口只回尾号。</div>
+  </div>
+
+  <div class="card">
+    <h2>4. 仓库列表（勾选要订阅的仓库）</h2>
     <div class="row" style="margin-bottom:8px;">
       <input id="repo-search" type="text" placeholder="搜索仓库名或描述…" autocomplete="off">
     </div>
@@ -177,13 +204,13 @@
   </div>
 
   <div class="card">
-    <h2>4. 仓库订阅卡片</h2>
+    <h2>5. 仓库订阅卡片</h2>
     <div id="card-msg" class="msg"></div>
     <div id="cards" style="margin-top:10px;"><span class="empty">加载配置后在这里编辑仓库卡片。</span></div>
   </div>
 
   <div class="card">
-    <h2>5. 保存</h2>
+    <h2>6. 保存</h2>
     <div class="row">
       <input id="note" type="text" placeholder="保存说明（可选，写入版本历史）">
       <button id="btn-save-cards">保存卡片配置</button>
@@ -194,7 +221,7 @@
 
   <div class="card">
     <details class="advanced" id="advanced-card">
-      <summary>6. 高级模式（整份 JSON 与历史版本）</summary>
+      <summary>7. 高级模式（整份 JSON 与历史版本）</summary>
       <p class="hint">mentions.logins / mentions.default 仍在这里编辑；保存前请确保 JSON 合法。</p>
       <textarea id="advanced-json" spellcheck="false" placeholder='{"mentions": {...}, "routes": [...]}'></textarea>
       <div class="row" style="margin-top:10px;">
@@ -231,6 +258,8 @@
   };
   var MENTION_KEYWORDS = ["actor", "author", "assignee", "reviewer"];
   var CHANNEL_TYPES = ["feishu", "telegram", "webhook"];
+  // Channel types offered when adding a NEW channel row; existing rows keep theirs.
+  var NEW_CHANNEL_TYPES = ["feishu"];
 
   function clone(value) {
     if (value === undefined) return undefined;
@@ -746,6 +775,8 @@
     TYPES: TYPES,
     TYPE_ORDER: TYPE_ORDER,
     MENTION_KEYWORDS: MENTION_KEYWORDS,
+    CHANNEL_TYPES: CHANNEL_TYPES,
+    NEW_CHANNEL_TYPES: NEW_CHANNEL_TYPES,
     defaultCard: defaultCard,
     routesToCards: routesToCards,
     cardsToRoutes: cardsToRoutes,
@@ -776,6 +807,7 @@
     chats: [],
     chatsError: "",
     githubStatus: null,
+    feishuStatus: null,
     revisions: [],
   };
 
@@ -786,6 +818,14 @@
   var authMsg = $("auth-msg");
   var githubStatusEl = $("github-status");
   var githubMsg = $("github-msg");
+  var webhookUrlInput = $("webhook-url");
+  var webhookSecretInput = $("webhook-secret");
+  var webhookStatusEl = $("webhook-status");
+  var webhookMsg = $("webhook-msg");
+  var feishuAppIdInput = $("feishu-app-id");
+  var feishuAppSecretInput = $("feishu-app-secret");
+  var feishuStatusEl = $("feishu-status");
+  var feishuMsg = $("feishu-msg");
   var reposEl = $("repos");
   var repoSearch = $("repo-search");
   var cardsEl = $("cards");
@@ -853,6 +893,12 @@
     if (result.data.error === "invalid_github_token") {
       return "GitHub token 无效" + (result.data.message ? "：" + result.data.message : "");
     }
+    if (result.data.error === "invalid_feishu_credentials") {
+      return "飞书凭据无效" + (result.data.message ? "：" + result.data.message : "");
+    }
+    if (result.data.error === "invalid_webhook_secret") {
+      return "Webhook Secret 无效" + (result.data.message ? "：" + result.data.message : "");
+    }
     if (result.data.message) return result.data.message;
     return result.data.error ? String(result.data.error) : "HTTP " + result.status;
   }
@@ -877,14 +923,10 @@
     if (!status) {
       githubStatusEl.className = "msg";
       githubStatusEl.textContent = "";
-      return;
-    }
-    if (!status.configured) {
+    } else if (!status.configured) {
       githubStatusEl.className = "msg";
       githubStatusEl.textContent = "尚未配置 GitHub token。";
-      return;
-    }
-    if (status.valid) {
+    } else if (status.valid) {
       var scopes = Array.isArray(status.scopes) && status.scopes.length ? status.scopes.join(", ") : "（未返回）";
       var countText = state.reposLoaded ? " · 可见 " + state.repos.length + " 个仓库" : "";
       githubStatusEl.className = "msg ok";
@@ -892,6 +934,41 @@
     } else {
       githubStatusEl.className = "msg err";
       githubStatusEl.textContent = "GitHub token 已失效（尾号 " + (status.last4 || "----") + "）：" + (status.message || "验证失败");
+    }
+    renderWebhookStatus();
+  }
+
+  function renderWebhookStatus() {
+    var status = state.githubStatus;
+    if (status && status.webhook_secret_configured) {
+      webhookStatusEl.className = "msg ok";
+      webhookStatusEl.textContent = "Webhook Secret 已配置 · 尾号 " + (status.webhook_secret_last4 || "----")
+        + "（GitHub 仓库 Settings → Webhooks 的 Secret 填同一个值）";
+    } else {
+      webhookStatusEl.className = "msg";
+      webhookStatusEl.textContent = "Webhook Secret 未配置（D1 无记录时回落 Worker env 的 GITHUB_WEBHOOK_SECRET）。";
+    }
+  }
+
+  function renderFeishuStatus() {
+    var status = state.feishuStatus;
+    if (!status) {
+      feishuStatusEl.className = "msg";
+      feishuStatusEl.textContent = "";
+      return;
+    }
+    if (!status.configured) {
+      feishuStatusEl.className = "msg";
+      feishuStatusEl.textContent = "飞书未配置。";
+      return;
+    }
+    if (status.valid) {
+      feishuStatusEl.className = "msg ok";
+      feishuStatusEl.textContent = "已连接 " + (status.app_id || "") + " · secret 尾号 " + (status.secret_last4 || "----");
+    } else {
+      feishuStatusEl.className = "msg err";
+      feishuStatusEl.textContent = "飞书凭据已失效（" + (status.app_id || "") + " · secret 尾号 "
+        + (status.secret_last4 || "----") + "）：" + (status.message || "验证失败");
     }
   }
 
@@ -1005,7 +1082,9 @@
     var type = ch && ch.type ? ch.type : "feishu";
     var target = ch && typeof ch.target === "string" ? ch.target : "";
     var typeOptions = "";
-    var channelTypes = ["feishu", "telegram", "webhook"];
+    // New channels only offer feishu; an existing telegram / webhook row keeps
+    // its own type as the only option so legacy routes are never dropped or rewritten.
+    var channelTypes = (type === "telegram" || type === "webhook") ? [type] : Model.NEW_CHANNEL_TYPES;
     for (var i = 0; i < channelTypes.length; i++) {
       var t = channelTypes[i];
       typeOptions += '<option value="' + t + '"' + (t === type ? " selected" : "") + ">" + t + "</option>";
@@ -1188,6 +1267,100 @@
     });
   }
 
+  function refreshFeishuStatus() {
+    api("GET", "/api/feishu/status").then(function (res) {
+      if (res.status !== 200) {
+        state.feishuStatus = { configured: false, valid: false, message: describeError(res) };
+      } else {
+        state.feishuStatus = res.data;
+      }
+      renderFeishuStatus();
+    }).catch(function (err) {
+      state.feishuStatus = { configured: false, valid: false, message: String(err) };
+      renderFeishuStatus();
+    });
+  }
+
+  function saveFeishuCredentials() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(feishuMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    var appId = feishuAppIdInput.value.trim();
+    var appSecret = feishuAppSecretInput.value.trim();
+    if (!appId || !appSecret) {
+      setMsg(feishuMsg, "请输入飞书 App ID 和 App Secret。", "err");
+      return;
+    }
+    setMsg(feishuMsg, "验证中…", "");
+    api("PUT", "/api/feishu/credentials", { app_id: appId, app_secret: appSecret }).then(function (res) {
+      if (res.status !== 200) {
+        setMsg(feishuMsg, "保存失败：" + describeError(res), "err");
+        return;
+      }
+      feishuAppSecretInput.value = "";
+      state.feishuStatus = {
+        configured: true,
+        valid: true,
+        app_id: res.data.app_id,
+        secret_last4: res.data.secret_last4,
+      };
+      renderFeishuStatus();
+      setMsg(feishuMsg, "已验证并保存：App ID " + res.data.app_id + "（secret 尾号 " + res.data.secret_last4 + "）。", "ok");
+      loadChats();
+    }).catch(function (err) {
+      setMsg(feishuMsg, "保存失败：" + String(err), "err");
+    });
+  }
+
+  function generateWebhookSecret() {
+    var bytes = new Uint8Array(32);
+    window.crypto.getRandomValues(bytes);
+    var hex = "";
+    for (var i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+    webhookSecretInput.value = hex;
+    setMsg(webhookMsg, "已生成 64 位 hex Secret（尚未保存；保存后把同一个值填进 GitHub 仓库 Webhooks 的 Secret）。", "");
+  }
+
+  function saveWebhookSecret() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(webhookMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    var secret = webhookSecretInput.value.trim();
+    if (secret.length < 16) {
+      setMsg(webhookMsg, "Webhook Secret 至少 16 个字符。", "err");
+      return;
+    }
+    setMsg(webhookMsg, "保存中…", "");
+    api("PUT", "/api/github/webhook-secret", { secret: secret }).then(function (res) {
+      if (res.status !== 200) {
+        setMsg(webhookMsg, "保存失败：" + describeError(res), "err");
+        return;
+      }
+      webhookSecretInput.value = "";
+      state.githubStatus = state.githubStatus || { configured: false, valid: false };
+      state.githubStatus.webhook_secret_configured = true;
+      state.githubStatus.webhook_secret_last4 = res.data.secret_last4;
+      renderWebhookStatus();
+      setMsg(webhookMsg, "已保存：Webhook Secret 尾号 " + res.data.secret_last4 + "（GitHub 仓库 Webhooks 的 Secret 填同一个值）。", "ok");
+    }).catch(function (err) {
+      setMsg(webhookMsg, "保存失败：" + String(err), "err");
+    });
+  }
+
+  function copyWebhookUrl() {
+    var url = webhookUrlInput.value || "";
+    if (!url) return;
+    try {
+      if (window.navigator && window.navigator.clipboard && window.navigator.clipboard.writeText) {
+        window.navigator.clipboard.writeText(url);
+        setMsg(webhookMsg, "Payload URL 已复制。", "ok");
+        return;
+      }
+    } catch (e) { /* clipboard unavailable */ }
+    webhookUrlInput.select();
+    setMsg(webhookMsg, "请手动复制上面的 Payload URL。", "");
+  }
+
   function saveGithubToken() {
     var input = $("github-token");
     var token = input.value.trim();
@@ -1294,6 +1467,7 @@
       renderRepoList();
       loadRevisions();
       refreshGithubStatus();
+      refreshFeishuStatus();
       loadChats();
     }).catch(function (err) {
       setMsg(authMsg, "加载失败：" + String(err), "err");
@@ -1495,11 +1669,16 @@
   repoSearch.addEventListener("input", renderRepoList);
   $("btn-load").addEventListener("click", loadConfig);
   $("btn-save-github").addEventListener("click", saveGithubToken);
+  $("btn-copy-webhook-url").addEventListener("click", copyWebhookUrl);
+  $("btn-gen-webhook").addEventListener("click", generateWebhookSecret);
+  $("btn-save-webhook").addEventListener("click", saveWebhookSecret);
+  $("btn-save-feishu").addEventListener("click", saveFeishuCredentials);
   $("btn-save-cards").addEventListener("click", saveCards);
   $("btn-save-json").addEventListener("click", saveAdvancedJson);
   $("btn-reload-json").addEventListener("click", loadConfig);
   $("btn-revisions").addEventListener("click", loadRevisions);
 
+  webhookUrlInput.value = window.location.origin + "/gh";
   loadToken();
   if (state.token) loadConfig();
 })();

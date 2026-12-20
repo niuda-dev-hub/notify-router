@@ -54,13 +54,16 @@ and audit, `outbox` for retries) instead of relying on GitHub. Deliberately
   never loaded at runtime.
 - **Admin API + admin page**: `/api/config` (GET/PUT), `/api/revisions`,
   `/api/revisions/{id}`, `/api/github/token`, `/api/github/status`,
-  `/api/github/repos` and `/api/feishu/chats` guarded by
+  `/api/github/repos`, `/api/github/webhook-secret`, `/api/feishu/chats`,
+  `/api/feishu/credentials` and `/api/feishu/status` guarded by
   `Authorization: Bearer <ADMIN_TOKEN>`; `/` is a Chinese-language admin page
-  served from Workers static assets — connect a GitHub token, pick repositories,
-  edit one card per repository (notification types / channels / @ mentions plus
-  "apply to all") and save; the whole JSON editor and revision history stay
-  collapsed below. The GitHub token lives only in the D1 `settings` table and
-  responses expose only its `last4`.
+  served from Workers static assets — connect a GitHub token (with the Webhook
+  Payload URL and secret generator/save controls), connect the Feishu app
+  (App ID / App Secret), pick repositories, edit one card per repository
+  (notification types / channels / @ mentions plus "apply to all") and save;
+  the whole JSON editor and revision history stay collapsed below. The GitHub
+  token, webhook secret and Feishu app credentials live only in the D1
+  `settings` table and responses expose only their last 4 characters.
 - **Strict validation**: unknown filter keys, empty arrays, blank strings and
   filters that can never match are rejected with the field path (D1, secret and
   API share one validator) — an invalid filter can never silently widen a rule
@@ -136,7 +139,7 @@ npx wrangler d1 migrations apply notify-router --remote
 npx wrangler secret put GITHUB_WEBHOOK_SECRET   # same value as in the GitHub webhook
 npx wrangler secret put ROUTES_JSON             # your rules, see routes.example.json (ignored once D1 has a config)
 npx wrangler secret put ADMIN_TOKEN             # admin API / admin page token
-npx wrangler secret put FEISHU_APP_ID
+npx wrangler secret put FEISHU_APP_ID               # optional: the admin page "飞书接入" saves to D1 instead
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put WEBHOOK_HMAC_SECRET     # optional, signs generic webhook payloads
@@ -147,7 +150,11 @@ npx wrangler deploy
 
 Then add a webhook in the GitHub repository (or organization): Payload URL
 `https://<host>/gh`, Content type `application/json`, Secret equal to
-`GITHUB_WEBHOOK_SECRET`, and whichever events your rules listen for.
+`GITHUB_WEBHOOK_SECRET` (or generate and save one in the admin page
+"GitHub 接入 → Webhook", which stores it in D1 and is used before the env
+fallback), and whichever events your rules listen for. Feishu credentials can
+likewise be saved in the admin page "飞书接入" (D1 `settings` first, env
+fallback).
 
 For the complete from-scratch deployment guide (including organization-level
 webhooks, post-deploy verification, upgrades/rollbacks and troubleshooting) see

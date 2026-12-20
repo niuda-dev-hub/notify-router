@@ -33,7 +33,7 @@ GitHub 不会自动重发失败的 webhook，免费的 Actions 分钟也会用�
 - **快速应答**：验签、落库后立刻返回 200；路由、渲染、首次发送在 `ctx.waitUntil()` 里执行。
 - **D1 outbox 重试**：发送失败进 `outbox`，cron（每 5 分钟）按指数退避重试，超过 `OUTBOX_MAX_ATTEMPTS`（默认 5）标 `dead`。
 - **规则存 D1，带版本历史**：路由规则和 @ 人映射存在 D1 的 `config` 表（单行，`id = 1`），每次保存追加一行到 `config_revisions`。`ROUTES_JSON` secret 只在 D1 还没有配置时回落；`routes.example.json` 只是假 ID 模板，运行时不会加载。
-- **管理 API + 管理页**：`/api/config`（GET/PUT）、`/api/revisions`、`/api/revisions/{id}`、`/api/github/token`、`/api/github/status`、`/api/github/repos`、`/api/feishu/chats`，用 `Authorization: Bearer <ADMIN_TOKEN>` 鉴权；`/` 是托管在 Workers 静态资源上的中文管理页：配置并验证 GitHub token → 拉仓库列表 → 一个仓库一张卡片（通知类型 / 通知渠道 / @人 +「应用到全部」）→ 保存，下方折叠整份 JSON 与历史版本。GitHub token 只存 D1 `settings` 表，接口只回尾号（`last4`）。
+- **管理 API + 管理页**：`/api/config`（GET/PUT）、`/api/revisions`、`/api/revisions/{id}`、`/api/github/token`、`/api/github/status`、`/api/github/repos`、`/api/github/webhook-secret`、`/api/feishu/chats`、`/api/feishu/credentials`、`/api/feishu/status`，用 `Authorization: Bearer <ADMIN_TOKEN>` 鉴权；`/` 是托管在 Workers 静态资源上的中文管理页：配置并验证 GitHub token（含 Webhook Payload URL 与 secret 生成/保存）→ 配置并验证飞书接入（App ID / App Secret）→ 拉仓库列表 → 一个仓库一张卡片（通知类型 / 通知渠道 / @人 +「应用到全部」）→ 保存，下方折叠整份 JSON 与历史版本。GitHub token、Webhook secret、飞书 App 凭据只存 D1 `settings` 表，接口只回尾号（`last4` / `secret_last4`）。
 - **强校验**：配置解析严格（D1、secret、API 走同一套校验器），未知过滤键、空数组、空字符串、不可能命中的过滤条件都会报错并给出字段路径，不会静默放宽成无条件匹配。
 - **飞书话题锚定**：同一「群 × 仓库 × 事件类型」的后续消息回复在首条消息的话题下；需要人处理的事件（`ready_for_review`、审核被撤销、CI 失败/超时）每次开新话题。
 - **@ 人**：`mention` 支持 `actor` / `author` / `assignee` / `reviewer` 和固定 GitHub login，按渠道映射到飞书 open_id / Telegram username；映射不到时回落 `mentions.default`。
@@ -91,7 +91,7 @@ npx wrangler d1 migrations apply notify-router --remote
 npx wrangler secret put GITHUB_WEBHOOK_SECRET   # 与 GitHub webhook 里的 Secret 相同
 npx wrangler secret put ROUTES_JSON             # 规则，参考 routes.example.json（D1 有配置后不再读取）
 npx wrangler secret put ADMIN_TOKEN             # 管理 API / 管理页 token
-npx wrangler secret put FEISHU_APP_ID
+npx wrangler secret put FEISHU_APP_ID               # 可选：也可在管理页「飞书接入」填，存 D1 优先
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put WEBHOOK_HMAC_SECRET     # 可选，给通用 webhook 载荷签名
@@ -100,7 +100,7 @@ npx wrangler secret put WEBHOOK_HMAC_SECRET     # 可选，给通用 webhook 载
 npx wrangler deploy
 ```
 
-然后在 GitHub 仓库（或组织）里加 webhook：Payload URL `https://<host>/gh`，Content type `application/json`，Secret 填和 `GITHUB_WEBHOOK_SECRET` 相同的值，选规则关心的事件。
+然后在 GitHub 仓库（或组织）里加 webhook：Payload URL `https://<host>/gh`，Content type `application/json`，Secret 填和 `GITHUB_WEBHOOK_SECRET` 相同的值（或直接在管理页「GitHub 接入 → Webhook」生成并保存到 D1，再把同一个值填进 GitHub），选规则关心的事件。飞书凭据同理可在管理页「飞书接入」保存到 D1 `settings`，运行时 D1 优先、env 回落。
 
 从零部署的完整步骤（含组织级 webhook、部署后验证、升级/回滚、排障）见 **[docs/deploy.md](docs/deploy.md)**；规则写法、话题锚定、HTTP API、D1 表结构见 **[docs/usage.md](docs/usage.md)**。
 

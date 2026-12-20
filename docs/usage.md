@@ -13,7 +13,8 @@
 ```
 GitHub POST /gh
   │
-  ├─ 验签：X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(GITHUB_WEBHOOK_SECRET, 原始 body 字节)
+  ├─ 验签：X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(webhook secret, 原始 body 字节)
+  │    webhook secret 来源：D1 settings `github_webhook_secret` → env `GITHUB_WEBHOOK_SECRET`
   │    失败 → 401 {"error":"invalid_signature"}，什么都不写
   │
   ├─ ping → 200 {"status":"pong"}（不碰数据库，不需要 ROUTES_JSON）
@@ -393,9 +394,12 @@ cron scheduled()（*/5 * * * *）
 | `GET` | `/api/revisions?limit=20` | `200 {"revisions":[{"id","created_at","note","routes"}]}`，新的在前；`limit` 默认 20、最大 100，非法 → `400 {"error":"invalid_limit"}` |
 | `GET` | `/api/revisions/{id}` | `200 {"id","created_at","note","config":{…}}`；不存在 → `404 {"error":"not_found"}` |
 | `PUT` | `/api/github/token` | body `{"token":"…"}`；用该 token 调 GitHub `/user` + `/user/repos?per_page=1` + `/user/orgs` 验证，成功 `200 {"ok":true,"login":"…","scopes":[…],"orgs":[…],"last4":"…"}` 并把 token 写入 D1 `settings`（`github_token`）；400 `{"error":"invalid_github_token","message":"…"}`（不落库）；body 不对 `400 {"error":"invalid_body"}` |
-| `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?"}`；已配置时实时调 GitHub `GET /user` 复验 |
+| `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?","webhook_secret_configured?":true,"webhook_secret_last4?":"…"}`；已配置时实时调 GitHub `GET /user` 复验；D1 存了 `github_webhook_secret` 时附带 `webhook_secret_configured:true` 与尾号（没存则不带这两个字段，env 回落不暴露） |
+| `PUT` | `/api/github/webhook-secret` | body `{"secret":"…"}`；长度须 ≥16（去首尾空白后），成功存 D1 `settings`（`github_webhook_secret`）并回 `200 {"ok":true,"secret_last4":"…"}`；太短/缺失 → `400 {"error":"invalid_webhook_secret","message":"…"}`（不落库）；body 不对 `400 {"error":"invalid_body"}` |
 | `GET` | `/api/github/repos` | 用存好的 token 拉 `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member`（最多 3 页），按 `full_name` 去重排序 → `200 {"repos":[{"full_name","private","archived","description"}]}`；未配置 token `400 {"error":"github_token_not_configured"}` |
-| `GET` | `/api/feishu/chats` | 用 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 换 tenant token 调 `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`；失败或未配凭据 `200 {"chats":[],"error":"…"}`（页面回退手填 target） |
+| `GET` | `/api/feishu/chats` | 凭据来源 **D1 settings（`feishu_app_id` / `feishu_app_secret`）→ env（`FEISHU_APP_ID` / `FEISHU_APP_SECRET`）**；换 tenant token 调 `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`；失败或未配凭据 `200 {"chats":[],"error":"…"}`（页面回退手填 target） |
+| `PUT` | `/api/feishu/credentials` | body `{"app_id":"cli_…","app_secret":"…"}`；用提交的凭据实时换 tenant token（不命中旧缓存）并调 `GET /open-apis/im/v1/chats?page_size=1` 验证，成功写 D1 `settings`（`feishu_app_id` / `feishu_app_secret`）→ `200 {"ok":true,"app_id":"cli_…","secret_last4":"…"}`；缺字段/空串/验证失败 → `400 {"error":"invalid_feishu_credentials","message":"…"}`（不落库）；body 不对 `400 {"error":"invalid_body"}` |
+| `GET` | `/api/feishu/status` | 未配 `200 {"configured":false,"valid":false}`；已配（D1 或 env 回落）实时验一次 tenant token：有效 `{"configured":true,"valid":true,"app_id":"cli_…","secret_last4":"…"}`，失效 `{"configured":true,"valid":false,"app_id":"cli_…","secret_last4":"…","message":"…"}` |
 | `GET` | `/` | 管理页（Workers 静态资源，见 6.2） |
 | 其它 | 任意 | `404 {"error":"not_found"}`（`/gh`、`/health`、`/api/*` 由 Worker 处理，其余交给 `ASSETS` 静态资源；没有 `ASSETS` 绑定时一律 404） |
 
@@ -403,7 +407,7 @@ cron scheduled()（*/5 * * * *）
 
 | 头 | 必需 | 说明 |
 | --- | --- | --- |
-| `X-Hub-Signature-256` | 是 | `sha256=<64 位 hex>`，HMAC-SHA256(GITHUB_WEBHOOK_SECRET, 原始 body 字节) |
+| `X-Hub-Signature-256` | 是 | `sha256=<64 位 hex>`，HMAC-SHA256(webhook secret, 原始 body 字节)；secret 取 D1 settings `github_webhook_secret`，回落 env `GITHUB_WEBHOOK_SECRET` |
 | `X-GitHub-Event` | 是 | 事件名；`ping` 直接回 pong |
 | `X-GitHub-Delivery` | 是（`ping` 除外） | 去重键 |
 
@@ -437,18 +441,35 @@ cron scheduled()（*/5 * * * *）
 
 `GET /api/github/repos`：用存好的 token 拉 `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member`，最多 3 页，按 `full_name` 去重排序，回 `{"repos":[{"full_name","private","archived","description"}]}`；没配 token → `400 {"error":"github_token_not_configured"}`。
 
-`GET /api/feishu/chats`：用 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 换 tenant token，调 `/open-apis/im/v1/chats?page_size=100`，回 `200 {"chats":[{"chat_id","name"}]}`；凭据缺失或飞书失败 → `200 {"chats":[],"error":"…"}`（页面回退手填 target，不抛 500）。
+`GET /api/feishu/chats`：凭据来源 **D1 settings（`feishu_app_id` / `feishu_app_secret`）优先，回落 env（`FEISHU_APP_ID` / `FEISHU_APP_SECRET`）**；换 tenant token，调 `/open-apis/im/v1/chats?page_size=100`，回 `200 {"chats":[{"chat_id","name"}]}`；凭据缺失或飞书失败 → `200 {"chats":[],"error":"…"}`（页面回退手填 target，不抛 500）。
+
+`PUT /api/feishu/credentials`：body `{"app_id":"cli_…","app_secret":"…"}`。
+
+- 缺字段 / 空串 / 非字符串 → `400 {"error":"invalid_feishu_credentials","message":"…"}`，不落库。
+- 用提交的凭据实时换 `tenant_access_token`（绕过并清掉该 appId 的旧 token 缓存，同 appId 换 secret 也能验出真伪），再调 `GET /open-apis/im/v1/chats?page_size=1` 确认能列群；任一步失败 → `400 {"error":"invalid_feishu_credentials","message":"<飞书原话>"}`（回显的 secret 会被替换成 `***`），不落库。
+- 成功 → 用一次 D1 batch 写入 `settings` 的 `feishu_app_id` 与 `feishu_app_secret`，回 `200 {"ok":true,"app_id":"cli_…","secret_last4":"…"}`；响应和日志不含明文 secret。
+
+`GET /api/feishu/status`：凭据来源同 `chats`（D1 → env）。未配 → `{"configured":false,"valid":false}`；已配则实时调一次 tenant token：有效 → `{"configured":true,"valid":true,"app_id":"cli_…","secret_last4":"…"}`，失效 → `{"configured":true,"valid":false,"app_id":"cli_…","secret_last4":"…","message":"…"}`（仍 200；失效时同时清掉该 appId 的 token 缓存）。
+
+`PUT /api/github/webhook-secret`：body `{"secret":"…"}`。
+
+- 去首尾空白后长度 < 16（含缺字段）→ `400 {"error":"invalid_webhook_secret","message":"…"}`，不落库。
+- 成功 → 写 `settings` 的 `github_webhook_secret`，回 `200 {"ok":true,"secret_last4":"…"}`。
+- body 不是合法 JSON / 不是对象 / `secret` 不是字符串 → `400 {"error":"invalid_body"}`。
+
+`POST /gh` 验签 secret 来源顺序：**D1 settings `github_webhook_secret` → env `GITHUB_WEBHOOK_SECRET`**；两处都没有 → 仍 `500 {"error":"webhook_secret_not_configured"}`。
 
 ### 6.2 管理页（`/`）
 
 `/` 由 `web/index.html` 提供（单文件、内联 CSS/JS、无外部 CDN / 外链依赖，离线可用，中文界面）：
 
-1. 填管理 token（只存 `sessionStorage`，页面重开要重填），点「加载配置」→ `GET /api/config`，显示来源与更新时间。
-2. 「GitHub 接入」卡片：填 GitHub token 点「保存并验证」→ `PUT /api/github/token`；已配置时自动 `GET /api/github/status` 显示「已连接 `<login>` · 权限 `<scopes>` · 可见 N 个仓库」，失效标红。
-3. 仓库列表：`GET /api/github/repos` 展示（带搜索框），勾选要订阅的仓库 → 生成对应仓库卡片。
-4. 仓库卡片（每仓一张，可展开）：**通知类型**（PR / Issue / CI 失败 / Release 四种复选）、**通知渠道**（可多个：feishu 下拉选 `GET /api/feishu/chats` 的群，列表不可用时手填 chat_id；telegram 填 chat id；webhook 填 URL）、**是否需要 @人**（开关 + `author` / `assignee` / `reviewer` / 指定 GitHub 登录名；固定登录名须已在 `config.mentions.logins` 里，不在时保存前提示）、「应用到全部」（把这张卡片的通知类型 / 通知渠道 / @人 复制到其它卡片，只改页面状态，点保存才落库）、「取消订阅（移出卡片）」。
-5. 「保存卡片配置」→ 卡片状态生成 `routes` 后 `PUT /api/config`（仍走服务端严格校验、版本历史、`updated_at`）；成功后可继续编辑或刷新。
-6. 折叠的「高级模式」保留整份配置 JSON 编辑框（`mentions.logins` / `mentions.default` 仍在这里改）与「按 JSON 保存」；历史版本列表点某一版 → `GET /api/revisions/{id}` 回填到卡片与高级 JSON（只填不自动保存）。
+1. 填管理 token（只存 `sessionStorage`，页面重开要重填），点「加载配置」→ `GET /api/config`，显示来源与更新时间；同时自动调 `GET /api/github/status`、`GET /api/feishu/status` 与 `GET /api/feishu/chats`。
+2. 「GitHub 接入」卡片：填 GitHub token 点「保存并验证」→ `PUT /api/github/token`；已配置时自动 `GET /api/github/status` 显示「已连接 `<login>` · 权限 `<scopes>` · 可见 N 个仓库」，失效标红。卡片里的「Webhook」小区：只读的 Payload URL（`location.origin + "/gh"`，带「复制」）、Webhook Secret 密码框 +「生成」（`crypto.getRandomValues` 生成 32 字节 hex）+「保存」（`PUT /api/github/webhook-secret`），已配置时状态行显示「Webhook Secret 已配置 · 尾号 xxxx」并提示 GitHub 仓库 Settings → Webhooks 的 Secret 填同一个值。
+3. 「飞书接入」卡片：App ID 输入框、App Secret 密码框、「保存并验证」→ `PUT /api/feishu/credentials`；状态行显示「已连接 `<app_id>` · secret 尾号 xxxx」/ 未配置 / 失效标红；保存成功后自动重拉 `GET /api/feishu/chats` 刷新群下拉。
+4. 仓库列表：`GET /api/github/repos` 展示（带搜索框），勾选要订阅的仓库 → 生成对应仓库卡片。
+5. 仓库卡片（每仓一张，可展开）：**通知类型**（PR / Issue / CI 失败 / Release 四种复选）、**通知渠道**（可多个：新增渠道只提供 feishu，下拉选 `GET /api/feishu/chats` 的群，列表不可用时手填 chat_id；已有配置里的 telegram / webhook 渠道照原样显示并保留，不会丢失或改写）、**是否需要 @人**（开关 + `author` / `assignee` / `reviewer` / 指定 GitHub 登录名；固定登录名须已在 `config.mentions.logins` 里，不在时保存前提示）、「应用到全部」（把这张卡片的通知类型 / 通知渠道 / @人 复制到其它卡片，只改页面状态，点保存才落库）、「取消订阅（移出卡片）」。
+6. 「保存卡片配置」→ 卡片状态生成 `routes` 后 `PUT /api/config`（仍走服务端严格校验、版本历史、`updated_at`）；成功后可继续编辑或刷新。
+7. 折叠的「高级模式」保留整份配置 JSON 编辑框（`mentions.logins` / `mentions.default` 仍在这里改）与「按 JSON 保存」；历史版本列表点某一版 → `GET /api/revisions/{id}` 回填到卡片与高级 JSON（只填不自动保存）。
 
 向后兼容：已有配置加载后不做修改直接保存语义等价。可辨认的规则折叠成卡片；卡片表达不了的特殊规则（例如 `hive-erp` 的 `ready_for_review` → @指定登录名）原样保留为卡片的高级规则；卡片生成的 PR action 集合会自动避开这些保留规则已覆盖的 action，避免同一事件双发。
 
@@ -458,13 +479,13 @@ cron scheduled()（*/5 * * * *）
 
 | 渠道 | `target` | 格式 | @ 人 | 凭据 |
 | --- | --- | --- | --- | --- |
-| `feishu` | 飞书 `chat_id`（`oc_…`） | `post` 富文本，`content` 同时带 `zh_cn` 和 `en_us`（同一份内容） | 真实 `at` 元素 `{"tag":"at","user_id":"ou_…","user_name":"…"}` | `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
+| `feishu` | 飞书 `chat_id`（`oc_…`） | `post` 富文本，`content` 同时带 `zh_cn` 和 `en_us`（同一份内容） | 真实 `at` 元素 `{"tag":"at","user_id":"ou_…","user_name":"…"}` | D1 settings `feishu_app_id` / `feishu_app_secret`，回落 `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
 | `telegram` | Telegram chat id（群 `-100…`） | `sendMessage`，`parse_mode: "HTML"`，`disable_web_page_preview: true`，超过 4000 字符截断 | 文本 id → `@username`，数字 id → `<a href="tg://user?id=…">` | `TELEGRAM_BOT_TOKEN` |
 | `webhook` | 任意 `https://` URL | `POST` JSON（见下） | JSON 里的 `mentions: [{id, name}]` | 无；可选 `WEBHOOK_HMAC_SECRET` |
 
 飞书细节：
 
-- `tenant_access_token` 从 `https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal` 获取，按 `app_id` 缓存在模块作用域，到期前 60 秒刷新。
+- `tenant_access_token` 从 `https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal` 获取，按 `app_id` + app secret 摘要缓存在模块作用域（同 appId 换 secret 不会命中旧 token），到期前 60 秒刷新。发送时凭据来源为 D1 settings（`feishu_app_id` / `feishu_app_secret`）优先，回落 env。
 - 消息体是 `post`：第一行标题，然后逐行正文，然后 URL 链接（`a` 元素），最后一行 @ 人；`title` 字段也设为消息标题。
 - 发送失败（非 2xx 或 `code !== 0`）会抛错，交给 outbox 重试。
 
@@ -513,7 +534,7 @@ Telegram 细节：标题加粗、正文逐行转义 HTML（`& < > "`），URL �
 
 `migrations/0004_settings.sql`：
 
-- `settings`：`key`（TEXT 主键）、`value`、`updated_at`（ISO 时间戳）的键值表。目前存 `github_token`（GitHub 访问令牌；接口只回 `last4`，响应和日志不出现明文）。
+- `settings`：`key`（TEXT 主键）、`value`、`updated_at`（ISO 时间戳）的键值表。目前存 `github_token`（GitHub 访问令牌）、`github_webhook_secret`（`/gh` 验签 secret，env 回落）、`feishu_app_id` / `feishu_app_secret`（飞书自建应用凭据，env 回落）；接口只回尾号（`last4` / `secret_last4`），响应和日志不出现明文。
 
 读取顺序（`loadConfig`）：D1 `config` 有行 → 用它（`source = "d1"`）；没行 → 回落 `env.ROUTES_JSON`（`source = "secret"`）；两样都没有 → 抛错（`invalid ROUTES_JSON: ROUTES_JSON is empty`）。
 

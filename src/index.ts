@@ -9,6 +9,7 @@ import type { Env } from "./types";
 import { verifyGitHubSignature } from "./signature";
 import { recordDelivery, processDelivery, retryOutbox, type DeliveryInput } from "./delivery";
 import { handleApi } from "./api";
+import { resolveGithubWebhookSecret } from "./settings";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -17,7 +18,7 @@ const json = (body: unknown, status = 200): Response =>
   });
 
 export async function handleGitHubWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const secret = env.GITHUB_WEBHOOK_SECRET;
+  const secret = await resolveGithubWebhookSecret(env);
   if (!secret) {
     console.error("notify-router: GITHUB_WEBHOOK_SECRET is not configured");
     return json({ error: "webhook_secret_not_configured" }, 500);

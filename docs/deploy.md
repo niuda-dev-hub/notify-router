@@ -60,11 +60,11 @@ npx wrangler d1 migrations apply notify-router --remote
 
 | 名称 | 类型 | 必填 | 默认 | 用途 |
 | --- | --- | --- | --- | --- |
-| `GITHUB_WEBHOOK_SECRET` | secret | 是 | — | 校验 `X-Hub-Signature-256` 的 HMAC secret；没配时 `POST /gh` 直接回 `500 {"error":"webhook_secret_not_configured"}` |
+| `GITHUB_WEBHOOK_SECRET` | secret | 是 | — | 校验 `X-Hub-Signature-256` 的 HMAC secret；没配时 `POST /gh` 直接回 `500 {"error":"webhook_secret_not_configured"}`。**可改用管理页「GitHub 接入 → Webhook」保存到 D1 `settings`（`github_webhook_secret`），运行时 D1 优先、env 回落** |
 | `ROUTES_JSON` | secret | 否（D1 有配置后不再读取，仅作回落） | — | 路由规则 + @ 人映射（JSON 字符串）。D1 `config` 表有行时不再读取；只在 D1 还没有配置时回落使用。5.1 kB 上限**已不再受限（存 D1）**，见 3.3 |
 | `ADMIN_TOKEN` | secret | 用管理 API / 管理页时必填 | — | 管理 API（`/api/*`）和管理页 `/` 的 Bearer token；没配时所有 `/api/*` 回 `503 {"error":"admin_token_not_configured"}` |
-| `FEISHU_APP_ID` | secret | 用飞书时必填 | — | 飞书自建应用 App ID |
-| `FEISHU_APP_SECRET` | secret | 用飞书时必填 | — | 飞书自建应用 App Secret |
+| `FEISHU_APP_ID` | secret | 用飞书时必填（也可在管理页「飞书接入」保存到 D1，D1 优先） | — | 飞书自建应用 App ID |
+| `FEISHU_APP_SECRET` | secret | 用飞书时必填（同上） | — | 飞书自建应用 App Secret |
 | `TELEGRAM_BOT_TOKEN` | secret | 用 Telegram 时必填 | — | Telegram bot token |
 | `WEBHOOK_HMAC_SECRET` | secret | 否 | — | 配置后给通用 webhook 载荷加 `X-Notify-Router-Signature` 头 |
 | `OUTBOX_MAX_ATTEMPTS` | var（明文） | 否 | `5` | outbox 行重试到第几次标 `dead`；非正整数回落默认 5 |
@@ -86,7 +86,7 @@ npx wrangler secret put WEBHOOK_HMAC_SECRET     # 可选
 
 非交互式（从文件读）：`cat routes.json | npx wrangler secret put ROUTES_JSON`。
 
-生成一个随机 webhook secret 可以用：`openssl rand -hex 32`。**同一个值**填进 Worker 的 `GITHUB_WEBHOOK_SECRET` 和 GitHub webhook 的 Secret 字段。
+生成一个随机 webhook secret 可以用：`openssl rand -hex 32`。**同一个值**填进 Worker 的 `GITHUB_WEBHOOK_SECRET` 和 GitHub webhook 的 Secret 字段；也可以直接在管理页「GitHub 接入 → Webhook」点「生成」+「保存」（存 D1 `settings` 的 `github_webhook_secret`，运行时 D1 优先于 env，两处都空时 `POST /gh` 仍回 500），再把同一个值填进 GitHub。飞书 App 凭据同理可在管理页「飞书接入」保存并验证（存 D1 `settings` 的 `feishu_app_id` / `feishu_app_secret`，D1 优先、env 回落）。
 
 `npx wrangler secret put` 在 Worker 还不存在时（首次部署前），wrangler 会先建一个只含空 `fetch` 的草稿 Worker 再写入 secret；之后 `npx wrangler deploy` 用真实代码覆盖它，secret 保留。想避免草稿步骤，也可以先 `npx wrangler deploy` 再配 secret（顺序不影响最终结果，只要在接入 GitHub webhook 前把 secret 配齐）。
 
@@ -162,7 +162,7 @@ curl -sS "$HOST/api/config" -H "Authorization: Bearer $ADMIN_TOKEN"
 # source 应为 "d1"
 ```
 
-也可以直接打开管理页 `$HOST/`（填同一个 token），在页面里加载配置、用仓库卡片编辑订阅（先在「GitHub 接入」配好 GitHub token）、保存、看历史版本；卡片表达不了的特殊规则会保留为高级规则，高级模式里仍有整份 JSON。GitHub token 只存 D1 `settings` 表，不是 Worker secret。
+也可以直接打开管理页 `$HOST/`（填同一个 token），在页面里加载配置、用仓库卡片编辑订阅（先在「GitHub 接入」配好 GitHub token、在「GitHub 接入 → Webhook」生成并保存 webhook secret、在「飞书接入」保存并验证飞书 App 凭据）、保存、看历史版本；卡片表达不了的特殊规则会保留为高级规则，高级模式里仍有整份 JSON。GitHub token、webhook secret、飞书 App 凭据都只存 D1 `settings` 表，不是 Worker secret。
 
 ### 3.5 设置 `OUTBOX_MAX_ATTEMPTS`（可选 var）
 
@@ -210,7 +210,7 @@ npm run deploy:dry-run # wrangler deploy --dry-run --outdir .wrangler-dry
 
 ## 5. GitHub 侧配置
 
-Payload URL 统一是 `https://<你的 Worker 域名>/gh`（不是 `/`，根路径 `/` 是管理页）。`Content type` 必须选 `application/json`（Worker 对**原始 body 字节**验签，`application/x-www-form-urlencoded` 会验签失败）。Secret 填和 Worker 的 `GITHUB_WEBHOOK_SECRET` **完全相同**的值。
+Payload URL 统一是 `https://<你的 Worker 域名>/gh`（不是 `/`，根路径 `/` 是管理页；管理页「GitHub 接入 → Webhook」里也会显示只读的 Payload URL 和「复制」按钮）。`Content type` 必须选 `application/json`（Worker 对**原始 body 字节**验签，`application/x-www-form-urlencoded` 会验签失败）。Secret 填和 Worker 的 `GITHUB_WEBHOOK_SECRET`（或管理页存进 D1 的 `github_webhook_secret`）**完全相同**的值。
 
 ### 5.1 仓库级 webhook（单个仓库）
 
@@ -239,7 +239,7 @@ GitHub 保存后立刻发一个 `ping`，Worker 回 `200 {"status":"pong"}`（`p
 
 ### 6.0 管理页
 
-打开 `https://<host>/` 应看到中文管理页；填 `ADMIN_TOKEN` 后点「加载配置」应显示配置来源与仓库卡片（刚部署、D1 还没导配置时来源显示 `secret 回落（ROUTES_JSON）`，按 [3.4](#34-把现有-routes_json-导进-d1) 导入后显示 D1）。在「GitHub 接入」填 GitHub token 点「保存并验证」应显示已连接 `<login>`、权限和仓库数；折叠的「高级模式」仍有整份 JSON 与历史版本。
+打开 `https://<host>/` 应看到中文管理页；填 `ADMIN_TOKEN` 后点「加载配置」应显示配置来源与仓库卡片（刚部署、D1 还没导配置时来源显示 `secret 回落（ROUTES_JSON）`，按 [3.4](#34-把现有-routes_json-导进-d1) 导入后显示 D1）。在「GitHub 接入」填 GitHub token 点「保存并验证」应显示已连接 `<login>`、权限和仓库数；「GitHub 接入 → Webhook」区显示 Payload URL（`<origin>/gh`）、可生成/保存 Secret 并显示尾号；「飞书接入」填 App ID / App Secret 点「保存并验证」应显示「已连接 `<app_id>` · secret 尾号 xxxx」并刷新下方群下拉；折叠的「高级模式」仍有整份 JSON 与历史版本。
 
 ### 6.1 健康检查
 
@@ -348,7 +348,7 @@ npx wrangler rollback                  # 不带参数时自动选上一个稳定
 
 验签失败。按顺序排查：
 
-1. GitHub webhook 的 **Secret** 和 Worker 的 `GITHUB_WEBHOOK_SECRET` 不一致（改了 secret 后要重新 `npx wrangler secret put`，GitHub 那边也要同步改）。
+1. GitHub webhook 的 **Secret** 和 Worker 验签用的 secret 不一致（验签 secret 取 D1 settings `github_webhook_secret`，没存时回落 `GITHUB_WEBHOOK_SECRET`；改了 secret 后 GitHub 那边也要同步改）。
 2. **Content type** 不是 `application/json`。Worker 对原始 body 字节验签，表单编码会变字节。
 3. 请求没有 `X-Hub-Signature-256` 头，或格式不是 `sha256=<64 位小写 hex>`。
 4. 中间有代理/WAF/网关改了 body 或去掉了头。
@@ -418,6 +418,8 @@ npx wrangler d1 execute notify-router --remote \
 | `400 {"error":"invalid_config","message":"…"}` | `PUT /api/config` 的 `config` 没通过校验（`message` 带字段路径），没有落库 |
 | `400 {"error":"invalid_body"}` | `PUT /api/config` 的 body 不是合法 JSON / 不是对象 / 缺 `config` |
 | `400 {"error":"invalid_limit"}` | `GET /api/revisions` 的 `limit` 不是 1–100 的整数 |
-| `500 {"error":"webhook_secret_not_configured"}` | 没配 `GITHUB_WEBHOOK_SECRET` |
+| `500 {"error":"webhook_secret_not_configured"}` | D1 `settings.github_webhook_secret` 和 env `GITHUB_WEBHOOK_SECRET` 都没配 |
+| `400 {"error":"invalid_feishu_credentials","message":"…"}` | `PUT /api/feishu/credentials` 缺字段或飞书验证失败（未落库） |
+| `400 {"error":"invalid_webhook_secret","message":"…"}` | `PUT /api/github/webhook-secret` 的 secret 去空白后不足 16 字符（未落库） |
 | `500 {"error":"storage_unavailable"}` | D1 写 `deliveries` 失败（binding 错、库被删、配额） |
 | 200 `accepted` 但没通知 | 规则没命中；或配置非法（D1 行或 `ROUTES_JSON` 没通过校验，日志里有 `notify-router: delivery processing failed` + `invalid config: …` / `invalid ROUTES_JSON: …` 带字段路径）；或渠道发送失败留在 outbox（见 8.3） |

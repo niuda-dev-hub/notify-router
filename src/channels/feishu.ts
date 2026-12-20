@@ -1,8 +1,11 @@
 /**
  * Feishu (Lark) self-built app channel.
  *
- * - tenant_access_token is fetched with FEISHU_APP_ID / FEISHU_APP_SECRET and
- *   cached in module scope until shortly before its expiry.
+ * - tenant_access_token is fetched with the effective Feishu app credentials
+ *   (D1 `settings` first, `FEISHU_APP_ID` / `FEISHU_APP_SECRET` env fallback)
+ *   and cached in module scope until shortly before its expiry. The cache key
+ *   includes a digest of the app secret so rotating the secret for the same
+ *   app id never reuses an old token.
  * - Messages are sent as `post` (rich text) so that mentions are REAL `at`
  *   elements: {"tag":"at","user_id":"ou_…","user_name":"…"} — never a plain
  *   "@name" string inside text.
@@ -14,6 +17,7 @@ import {
   upsertThreadAnchor,
   type ThreadAnchorRow,
 } from "../db";
+import { resolveFeishuCredentials } from "../settings";
 
 const API_BASE = "https://open.feishu.cn/open-apis";
 const TOKEN_URL = `${API_BASE}/auth/v3/tenant_access_token/internal`;
@@ -36,10 +40,29 @@ export function resetFeishuTokenCache(): void {
   tokenCache.clear();
 }
 
-export async function getTenantToken(appId: string, appSecret: string, nowMs: number = Date.now()): Promise<string> {
-  const cached = tokenCache.get(appId);
-  if (cached && cached.expiresAt - REFRESH_SKEW_MS > nowMs) return cached.token;
+/** Short digest of the app secret; keeps tokens for a rotated secret in a separate cache slot. */
+async function secretDigest(appSecret: string): Promise<string> {
+  const bytes = new TextEncoder().encode(appSecret);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  let hex = "";
+  for (const byte of new Uint8Array(digest)) hex += byte.toString(16).padStart(2, "0");
+  return hex.slice(0, 16);
+}
 
+async function tokenCacheKey(appId: string, appSecret: string): Promise<string> {
+  return `${appId}:${await secretDigest(appSecret)}`;
+}
+
+/** Drop cached tokens for one app id (all secret digests). */
+function dropCachedTokens(appId: string): void {
+  const prefix = `${appId}:`;
+  for (const key of Array.from(tokenCache.keys())) {
+    if (key.startsWith(prefix)) tokenCache.delete(key);
+  }
+}
+
+/** Exchange app credentials for a fresh tenant token (never reads the cache). */
+async function fetchTenantToken(appId: string, appSecret: string, nowMs: number): Promise<string> {
   const res = await fetch(TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -55,8 +78,53 @@ export async function getTenantToken(appId: string, appSecret: string, nowMs: nu
     throw new Error(`feishu token error: HTTP ${res.status} code=${data.code ?? "?"} msg=${data.msg ?? "?"}`);
   }
   const ttlSec = Number(data.expire) > 0 ? Number(data.expire) : DEFAULT_TOKEN_TTL_SECONDS;
-  tokenCache.set(appId, { token: data.tenant_access_token, expiresAt: nowMs + ttlSec * 1000 });
+  tokenCache.set(await tokenCacheKey(appId, appSecret), {
+    token: data.tenant_access_token,
+    expiresAt: nowMs + ttlSec * 1000,
+  });
   return data.tenant_access_token;
+}
+
+export async function getTenantToken(appId: string, appSecret: string, nowMs: number = Date.now()): Promise<string> {
+  const cacheKey = await tokenCacheKey(appId, appSecret);
+  const cached = tokenCache.get(cacheKey);
+  if (cached && cached.expiresAt - REFRESH_SKEW_MS > nowMs) return cached.token;
+  return fetchTenantToken(appId, appSecret, nowMs);
+}
+
+/**
+ * Validate candidate Feishu app credentials with live API calls: exchange them
+ * for a tenant token (cache bypassed) and list one chat. Returns the tenant
+ * token on success; throws an Error carrying Feishu's message on failure.
+ */
+export async function verifyFeishuCredentials(appId: string, appSecret: string): Promise<string> {
+  dropCachedTokens(appId);
+  const token = await fetchTenantToken(appId, appSecret, Date.now());
+  const res = await fetch(`${API_BASE}/im/v1/chats?page_size=1`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  let data: any;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`feishu chats request failed: HTTP ${res.status} (non-JSON response)`);
+  }
+  if (!res.ok || data?.code !== 0) {
+    throw new Error(`feishu chats error: HTTP ${res.status} code=${data?.code ?? "?"} msg=${data?.msg ?? "?"}`);
+  }
+  return token;
+}
+
+/** Live tenant-token check for status endpoints; never returns the token. */
+export async function checkTenantToken(appId: string, appSecret: string): Promise<void> {
+  try {
+    await fetchTenantToken(appId, appSecret, Date.now());
+  } catch (err) {
+    // Credentials rejected: drop any cached token for this app so sends stop using stale ones.
+    dropCachedTokens(appId);
+    throw err;
+  }
 }
 
 export type FeishuPostElement =
@@ -114,11 +182,11 @@ export function feishuChannel(env: Env): Channel {
   return {
     type: "feishu",
     async send(target: string, message: NotifyMessage): Promise<void> {
-      const appId = env.FEISHU_APP_ID;
-      const appSecret = env.FEISHU_APP_SECRET;
-      if (!appId || !appSecret) {
+      const creds = await resolveFeishuCredentials(env);
+      if (!creds) {
         throw new Error("feishu channel is not configured: set FEISHU_APP_ID and FEISHU_APP_SECRET");
       }
+      const { appId, appSecret } = creds;
       const token = await getTenantToken(appId, appSecret);
       const post = buildFeishuPost(message);
       const content = JSON.stringify({ zh_cn: post, en_us: post });

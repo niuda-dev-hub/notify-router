@@ -74,11 +74,11 @@ development.
 
 | Name | Kind | Required | Default | Purpose |
 | --- | --- | --- | --- | --- |
-| `GITHUB_WEBHOOK_SECRET` | secret | yes | — | HMAC secret for `X-Hub-Signature-256`; when unset, `POST /gh` returns `500 {"error":"webhook_secret_not_configured"}` |
+| `GITHUB_WEBHOOK_SECRET` | secret | yes | — | HMAC secret for `X-Hub-Signature-256`; when unset, `POST /gh` returns `500 {"error":"webhook_secret_not_configured"}`. **Can instead be saved from the admin page "GitHub 接入 → Webhook" into D1 `settings` (`github_webhook_secret`); D1 wins at runtime, env is the fallback** |
 | `ROUTES_JSON` | secret | no (ignored once D1 has a config; fallback only) | — | Routing rules + mention mapping (JSON string). Not read once the D1 `config` table has a row; only a fallback while D1 is empty. The 5.1 kB limit **no longer applies (config lives in D1)**, see 3.3 |
 | `ADMIN_TOKEN` | secret | when using the admin API / admin page | — | Bearer token for the admin API (`/api/*`) and admin page `/`; when unset every `/api/*` returns `503 {"error":"admin_token_not_configured"}` |
-| `FEISHU_APP_ID` | secret | when using Feishu | — | Feishu self-built app App ID |
-| `FEISHU_APP_SECRET` | secret | when using Feishu | — | Feishu self-built app App Secret |
+| `FEISHU_APP_ID` | secret | when using Feishu (or save it in the admin page "飞书接入"; D1 wins) | — | Feishu self-built app App ID |
+| `FEISHU_APP_SECRET` | secret | when using Feishu (same) | — | Feishu self-built app App Secret |
 | `TELEGRAM_BOT_TOKEN` | secret | when using Telegram | — | Telegram bot token |
 | `WEBHOOK_HMAC_SECRET` | secret | no | — | When set, adds `X-Notify-Router-Signature` to generic webhook payloads |
 | `OUTBOX_MAX_ATTEMPTS` | plain var | no | `5` | Attempts before an outbox row is marked `dead`; non-positive / non-numeric values fall back to 5 |
@@ -106,7 +106,12 @@ Non-interactive (read from a file):
 
 To generate a random webhook secret: `openssl rand -hex 32`. Put the **same
 value** into the Worker's `GITHUB_WEBHOOK_SECRET` and the GitHub webhook's
-Secret field.
+Secret field; or click "生成" + "保存" in the admin page "GitHub 接入 → Webhook"
+(stored in D1 `settings` as `github_webhook_secret`, which wins over env at
+runtime; when both are empty `POST /gh` still returns 500) and paste the same
+value into GitHub. Feishu app credentials can likewise be saved and verified in
+the admin page "飞书接入" (D1 `settings` `feishu_app_id` / `feishu_app_secret`,
+D1 first, env fallback).
 
 If the Worker does not exist yet (before the first deploy),
 `npx wrangler secret put` first creates a draft Worker with an empty `fetch`
@@ -206,9 +211,12 @@ curl -sS "$HOST/api/config" -H "Authorization: Bearer $ADMIN_TOKEN"
 
 You can also open the admin page `$HOST/` (enter the same token) to load the
 config, edit subscriptions with repository cards (first save a GitHub token in
-the "GitHub 接入" card), save and browse revisions; rules cards cannot express
-are kept as per-card advanced rules, and the advanced mode still has the whole
-JSON. The GitHub token lives in the D1 `settings` table, not a Worker secret.
+the "GitHub 接入" card, generate/save the webhook secret under "GitHub 接入 →
+Webhook", and save/verify the Feishu app credentials in "飞书接入"), save and
+browse revisions; rules cards cannot express are kept as per-card advanced
+rules, and the advanced mode still has the whole JSON. The GitHub token, webhook
+secret and Feishu app credentials live in the D1 `settings` table, not Worker
+secrets.
 
 ### 3.5 Setting `OUTBOX_MAX_ATTEMPTS` (optional var)
 
@@ -262,10 +270,10 @@ npm run deploy:dry-run # wrangler deploy --dry-run --outdir .wrangler-dry
 
 ## 5. GitHub side
 
-The Payload URL is always `https://<your-worker-host>/gh` (not `/`; the root path is the admin page). `Content type` must be `application/json` (the Worker
+The Payload URL is always `https://<your-worker-host>/gh` (not `/`; the root path is the admin page — the admin page "GitHub 接入 → Webhook" also shows a read-only Payload URL with a copy button). `Content type` must be `application/json` (the Worker
 verifies the **raw body bytes**; `application/x-www-form-urlencoded` will fail
 verification). The Secret must be **identical** to the Worker's
-`GITHUB_WEBHOOK_SECRET`.
+`GITHUB_WEBHOOK_SECRET` (or the `github_webhook_secret` saved to D1 from the admin page).
 
 ### 5.1 Repository-level webhook (one repository)
 
@@ -316,8 +324,12 @@ should appear (right after deploying, before importing config, the source reads
 `secret 回落（ROUTES_JSON）`; after
 [3.4](#34-importing-the-existing-routes_json-into-d1) it reads D1). Enter a
 GitHub token in "GitHub 接入" and click "保存并验证"; it should show the
-connected `<login>`, scopes and repository count. The collapsed "高级模式"
-still contains the whole JSON editor and revision history.
+connected `<login>`, scopes and repository count. The "GitHub 接入 → Webhook"
+area shows the Payload URL (`<origin>/gh`), can generate/save a secret and
+shows its last 4 chars; in "飞书接入" enter App ID / App Secret and click
+"保存并验证" — it should show "已连接 `<app_id>` · secret 尾号 xxxx" and refresh
+the chat dropdown. The collapsed "高级模式" still contains the whole JSON editor
+and revision history.
 
 ### 6.1 Health check
 
@@ -438,9 +450,9 @@ conversely, do not assume rolling back code reverts the schema — new tables st
 
 Signature verification failed. Check, in order:
 
-1. The GitHub webhook **Secret** differs from the Worker's
-   `GITHUB_WEBHOOK_SECRET` (after rotating, re-run `npx wrangler secret put`
-   and update GitHub too).
+1. The GitHub webhook **Secret** differs from the secret the Worker verifies
+   with (the Worker reads D1 settings `github_webhook_secret` and falls back to
+   `GITHUB_WEBHOOK_SECRET`; after rotating, update GitHub too).
 2. **Content type** is not `application/json`. The Worker verifies the raw body
    bytes; form encoding changes them.
 3. The request lacks `X-Hub-Signature-256`, or it is not `sha256=<64 lowercase
@@ -536,6 +548,8 @@ Cloudflare's edge without depending on workers.dev) for better stability.
 | `400 {"error":"invalid_config","message":"…"}` | `PUT /api/config` `config` failed validation (`message` carries the field path); nothing written |
 | `400 {"error":"invalid_body"}` | `PUT /api/config` body is not valid JSON / not an object / missing `config` |
 | `400 {"error":"invalid_limit"}` | `GET /api/revisions` `limit` is not an integer in 1–100 |
-| `500 {"error":"webhook_secret_not_configured"}` | `GITHUB_WEBHOOK_SECRET` is not set |
+| `500 {"error":"webhook_secret_not_configured"}` | Neither D1 `settings.github_webhook_secret` nor env `GITHUB_WEBHOOK_SECRET` is set |
+| `400 {"error":"invalid_feishu_credentials","message":"…"}` | `PUT /api/feishu/credentials` missing fields or Feishu validation failed (nothing stored) |
+| `400 {"error":"invalid_webhook_secret","message":"…"}` | `PUT /api/github/webhook-secret` secret shorter than 16 chars after trimming (nothing stored) |
 | `500 {"error":"storage_unavailable"}` | Writing `deliveries` to D1 failed (binding, deleted DB, quota) |
 | 200 `accepted` but no notification | No rule matched; or the config is invalid (D1 row or `ROUTES_JSON` failed validation; logs show `notify-router: delivery processing failed` + `invalid config: …` / `invalid ROUTES_JSON: …` with the field path); or the channel send failed and sits in the outbox (see 8.3) |
