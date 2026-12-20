@@ -1,3 +1,5 @@
+简体中文 | [English](README.en.md)
+
 <p align="center">
   <img src="assets/logo.svg" width="92" alt="notify-router logo">
 </p>
@@ -5,7 +7,7 @@
 <h1 align="center">notify-router</h1>
 
 <p align="center">
-  GitHub webhooks in, Feishu / Telegram / generic webhook out — on Cloudflare Workers, with a D1 outbox and no KV.
+  GitHub webhook 进，飞书 / Telegram / 通用 webhook 出 —— 跑在 Cloudflare Workers 上，用 D1 outbox 保证送达，不用 KV。
 </p>
 
 <p align="center">
@@ -16,18 +18,29 @@
   <img alt="tests" src="https://img.shields.io/badge/tests-vitest-6e9f18">
 </p>
 
-`notify-router` is a small, self-hosted webhook notification router. It receives
-GitHub webhooks on `POST /gh`, verifies the HMAC signature over the raw body,
-filters payloads against rules stored in a secret (`ROUTES_JSON`), and fans the
-notification out to one or more channel adapters: **Feishu** (self-built app),
-**Telegram**, and a **generic webhook**.
+## 这是什么
 
-GitHub does not redeliver webhooks automatically and free Actions minutes run
-out — so delivery state is made durable in **D1** (`deliveries` for dedupe and
-audit, `outbox` for retries) instead of relying on GitHub. Deliberately **no
-KV**: writes are expensive and a queue needs more than KV can give.
+`notify-router` 是一个小而自托管的 webhook 通知路由。它在 `POST /gh` 接收 GitHub webhook，对**原始请求体**做 HMAC 签名校验，按存在 secret（`ROUTES_JSON`）里的规则过滤，然后把通知分发到一个或多个渠道适配器：**飞书**（自建应用）、**Telegram**、**通用 webhook**。
 
-## Architecture
+## 为什么
+
+GitHub 不会自动重发失败的 webhook，免费的 Actions 分钟也会用尽 —— 所以投递状态放在 **D1** 里（`deliveries` 用于去重和审计，`outbox` 用于重试），不依赖 GitHub 重发。刻意**不用 KV**：写入贵，而且队列需要的能力 KV 给不了。
+
+## 核心特性
+
+- **验签**：`X-Hub-Signature-256`，HMAC-SHA256 对原始 body 字节校验，常量时间比较。
+- **幂等去重**：`X-GitHub-Delivery` 写入 `deliveries`（`INSERT OR IGNORE`），重复投递直接回 `duplicate`。
+- **快速应答**：验签、落库后立刻返回 200；路由、渲染、首次发送在 `ctx.waitUntil()` 里执行。
+- **D1 outbox 重试**：发送失败进 `outbox`，cron（每 5 分钟）按指数退避重试，超过 `OUTBOX_MAX_ATTEMPTS`（默认 5）标 `dead`。
+- **规则即配置**：路由规则和 @ 人映射都在 `ROUTES_JSON` secret 里，`routes.example.json` 只是假 ID 模板，运行时不会加载。
+- **强校验**：`ROUTES_JSON` 解析严格，未知过滤键、空数组、空字符串、不可能命中的过滤条件都会在解析时报错并给出字段路径，不会静默放宽成无条件匹配。
+- **飞书话题锚定**：同一「群 × 仓库 × 事件类型」的后续消息回复在首条消息的话题下；需要人处理的事件（`ready_for_review`、审核被撤销、CI 失败/超时）每次开新话题。
+- **@ 人**：`mention` 支持 `actor` / `author` / `assignee` / `reviewer` 和固定 GitHub login，按渠道映射到飞书 open_id / Telegram username；映射不到时回落 `mentions.default`。
+- **多通道**：飞书自建应用（`post` 富文本 + 真实 `at`）、Telegram（HTML）、通用 webhook（JSON，可选 HMAC 签名）。
+- **零运行时依赖**：`npm run build` 产出单文件 `dist/worker.mjs`，可直接走 Workers REST API 上传。
+- **无 KV**：只有 D1 一个持久化存储。
+
+## 架构
 
 ```mermaid
 flowchart LR
@@ -50,371 +63,74 @@ flowchart LR
     SEND --> WH["Generic webhook"]
 ```
 
-Flow:
+流程简述（细节见 [docs/usage.md](docs/usage.md)）：
 
-1. `POST /gh` verifies `X-Hub-Signature-256` against `GITHUB_WEBHOOK_SECRET`
-   using the **raw body bytes** and a constant-time comparison.
-2. `ping` events are answered with `200 {"status":"pong"}` immediately.
-3. The delivery id (`X-GitHub-Delivery`) is inserted into `deliveries` with
-   `INSERT OR IGNORE`; a repeat returns `200 {"status":"duplicate"}` and does
-   nothing else.
-4. The Worker returns `200 {"status":"accepted"}` immediately. Routing,
-   rendering, outbox insertion and the first send attempt run in
-   `ctx.waitUntil()`.
-5. Failed sends stay in `outbox` as `failed` with exponential backoff. The cron
-   trigger (`scheduled()`) retries due rows until they reach
-   `OUTBOX_MAX_ATTEMPTS`, then marks them `dead`.
+1. `POST /gh` 用原始 body 字节校验 `X-Hub-Signature-256`（secret = `GITHUB_WEBHOOK_SECRET`）。
+2. `ping` 事件直接回 `200 {"status":"pong"}`，不碰数据库。
+3. `X-GitHub-Delivery` 以 `INSERT OR IGNORE` 写入 `deliveries`；重复投递回 `200 {"status":"duplicate"}`，什么都不做。
+4. Worker 立刻回 `200 {"status":"accepted"}`；路由、渲染、写 outbox、首次发送都在 `ctx.waitUntil()` 里执行。
+5. 发送失败留在 `outbox`（`failed` + 指数退避）；cron `scheduled()` 重试到期行，达到 `OUTBOX_MAX_ATTEMPTS` 后标 `dead`。
 
-## Quick start (wrangler)
+## 快速开始（简版）
 
-Requirements: Node 22.5+ for the test suite (tests use the built-in
-`node:sqlite`), tested on Node 24; npm; a Cloudflare account; and `wrangler`
-(installed as a dev dependency). The Worker itself needs no Node.
+环境要求：Cloudflare 账号；Node 22.5+（测试用内置 `node:sqlite`，在 Node 24 上验证过）；`npm install`（`wrangler` 是 devDependency）。Worker 本身不需要 Node。
 
 ```bash
 git clone https://github.com/niuda-dev-hub/notify-router.git
 cd notify-router
 npm install
 
-# 1. Create the D1 database and paste the printed database_id into wrangler.toml
+# 1. 建 D1 库，把打印的 database_id 填进 wrangler.toml
 npx wrangler d1 create notify-router
 
-# 2. Apply the schema (deliveries + outbox + thread_anchors)
+# 2. 应用迁移（deliveries + outbox + thread_anchors）
 npx wrangler d1 migrations apply notify-router --remote
 
-# 3. Secrets
-npx wrangler secret put GITHUB_WEBHOOK_SECRET   # same value as in the GitHub webhook
-npx wrangler secret put ROUTES_JSON             # your rules, see routes.example.json
+# 3. secrets
+npx wrangler secret put GITHUB_WEBHOOK_SECRET   # 与 GitHub webhook 里的 Secret 相同
+npx wrangler secret put ROUTES_JSON             # 规则，参考 routes.example.json
 npx wrangler secret put FEISHU_APP_ID
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
-npx wrangler secret put WEBHOOK_HMAC_SECRET     # optional, signs generic webhook payloads
+npx wrangler secret put WEBHOOK_HMAC_SECRET     # 可选，给通用 webhook 载荷签名
 
-# 4. Deploy
+# 4. 部署
 npx wrangler deploy
 ```
 
-Then in the GitHub repository: **Settings → Webhooks → Add webhook**
+然后在 GitHub 仓库（或组织）里加 webhook：Payload URL `https://<host>/gh`，Content type `application/json`，Secret 填和 `GITHUB_WEBHOOK_SECRET` 相同的值，选规则关心的事件。
 
-- Payload URL: `https://<your-worker-host>/gh`
-- Content type: `application/json`
-- Secret: the same value as `GITHUB_WEBHOOK_SECRET`
-- Events: whichever events your rules listen for (`pull_request`, `issues`,
-  `workflow_run`, `push`, `release`, …)
+从零部署的完整步骤（含组织级 webhook、部署后验证、升级/回滚、排障）见 **[docs/deploy.md](docs/deploy.md)**；规则写法、话题锚定、HTTP API、D1 表结构见 **[docs/usage.md](docs/usage.md)**。
 
-GitHub sends a `ping` immediately; the Worker replies `200 {"status":"pong"}`.
+## 渠道
 
-### Deploy without wrangler (REST upload)
-
-`npm run build` produces a single bundle with **zero runtime dependencies**:
-
-```bash
-npm run build          # → dist/worker.mjs (~28 KB, no imports)
-```
-
-`dist/worker.mjs` can be uploaded through the Cloudflare Workers REST API
-(`PUT /accounts/{account_id}/workers/scripts/{script_name}` with
-`Content-Type: application/javascript`) together with the D1 binding and
-secrets. `npm run deploy:dry-run` (`wrangler deploy --dry-run`) validates the
-bundle without any Cloudflare credentials.
-
-### Local development
-
-```bash
-npm test               # vitest: signature, routing, mentions, payloads, outbox
-npm run typecheck      # tsc --noEmit
-npm run build          # single-file dist/worker.mjs
-npm run deploy:dry-run # wrangler dry run, no credentials needed
-
-# optional: run locally with a local D1
-npx wrangler d1 migrations apply notify-router --local
-npx wrangler dev
-```
-
-## Configuration reference
-
-### Environment / secrets
-
-| Name | Kind | Required | Default | Purpose |
+| 渠道 | `target` | 格式 | @ 人 | 凭据 |
 | --- | --- | --- | --- | --- |
-| `DB` | D1 binding | yes | — | Durable state (`deliveries`, `outbox`, `thread_anchors`) |
-| `GITHUB_WEBHOOK_SECRET` | secret | yes | — | HMAC secret for `X-Hub-Signature-256` |
-| `ROUTES_JSON` | secret | yes | — | Routing rules + mention mapping (JSON string) |
-| `FEISHU_APP_ID` | secret | for Feishu | — | Feishu self-built app id |
-| `FEISHU_APP_SECRET` | secret | for Feishu | — | Feishu self-built app secret |
-| `TELEGRAM_BOT_TOKEN` | secret | for Telegram | — | Telegram bot token |
-| `WEBHOOK_HMAC_SECRET` | secret | no | — | Adds `X-Notify-Router-Signature` to webhook payloads |
-| `OUTBOX_MAX_ATTEMPTS` | var | no | `5` | Attempts before an outbox row becomes `dead` |
+| `feishu` | 飞书 `chat_id`（`oc_…`） | `post` 富文本（`zh_cn` + `en_us`） | 真实 `at` 元素：`{"tag":"at","user_id":"ou_…","user_name":"…"}`，不是纯文本 `@name` | `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
+| `telegram` | Telegram chat id（群为 `-100…`） | HTML（`parse_mode: "HTML"`），超过 4000 字符截断 | 文本 id 渲染成 `@username`，数字 id 渲染成 `<a href="tg://user?id=…">` | `TELEGRAM_BOT_TOKEN` |
+| `webhook` | 任意 `https://` URL | `POST` JSON | JSON body 里的 `mentions: [{id, name}]` | 无；可选 `WEBHOOK_HMAC_SECRET` |
 
-Rules live **only** in the `ROUTES_JSON` secret. Set it with
-`npx wrangler secret put ROUTES_JSON` (paste the JSON when prompted) or
-`cat routes.json | npx wrangler secret put ROUTES_JSON` in a non-interactive
-shell. `routes.example.json` in the repository is a template with fake ids and
-is never loaded at runtime.
+## 文档导航
 
-### `ROUTES_JSON` schema
+| 文档 | 内容 |
+| --- | --- |
+| [README.md](README.md) | 中文总览（默认） |
+| [README.en.md](README.en.md) | English overview |
+| [docs/deploy.md](docs/deploy.md) | 从零部署：D1、secrets、GitHub webhook、验证、升级/回滚、排障 |
+| [docs/deploy.en.md](docs/deploy.en.md) | Deployment guide (English) |
+| [docs/usage.md](docs/usage.md) | 使用：生命周期、`ROUTES_JSON` schema、场景配方、@ 人、话题锚定、HTTP API、D1 表 |
+| [docs/usage.en.md](docs/usage.en.md) | Usage guide (English) |
+| [routes.example.json](routes.example.json) | 假 ID 的规则模板（运行时不会加载） |
+| [LICENSE](LICENSE) | MIT |
 
-```json
-{
-  "mentions": {
-    "logins": {
-      "octocat": { "feishu": "ou_00000000000000000000000000000000", "telegram": "octocat_demo" }
-    },
-    "default": {
-      "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
-      "telegram": ["oncall_demo"]
-    }
-  },
-  "routes": [
-    {
-      "name": "PR ready for review → Feishu",
-      "match": {
-        "repo": ["niuda-dev-hub/*"],
-        "event": ["pull_request"],
-        "action": ["opened", "ready_for_review"],
-        "filters": { "draft": false, "branch": "main" }
-      },
-      "mention": ["author", "reviewer"],
-      "channels": [
-        { "type": "feishu", "target": "oc_00000000000000000000000000000000" },
-        { "type": "telegram", "target": "-1000000000000" },
-        { "type": "webhook", "target": "https://example.com/hooks/notify-router" }
-      ]
-    }
-  ]
-}
-```
+## 非目标（v1）
 
-Top level:
-
-| Field | Type | Notes |
-| --- | --- | --- |
-| `routes` | array | Required, non-empty. Rules are evaluated in order; every matching rule fires. |
-| `routes[].name` | string | Optional label for logs. |
-| `routes[].match` | object | Required. See below. |
-| `routes[].mention` | string \| string[] | Optional. Mention specs, see **Mentions**. |
-| `routes[].channels` | array | Required. `{ "type": "feishu" \| "telegram" \| "webhook", "target": "..." }`. |
-| `mentions` | object | Optional. `logins` and `default` maps. |
-
-`match` fields:
-
-| Field | Type | Values |
-| --- | --- | --- |
-| `repo` | string \| string[] | `owner/name` (exact), `owner/*` (prefix), `*` (any). |
-| `event` | string \| string[] | GitHub event name from `X-GitHub-Event` (`pull_request`, `issues`, `workflow_run`, `push`, `release`, …). |
-| `action` | string \| string[] | Optional. Matches `payload.action`; omit to match any action. |
-| `filters.conclusion` | string \| string[] | Optional. Matches `workflow_run.conclusion` / `check_run.conclusion`. Missing conclusion never matches. |
-| `filters.branch` | string \| string[] | Optional. Matches the branch the event concerns: `pull_request.base.ref` for PR events, the pushed branch for `push`, `workflow_run.head_branch` for `workflow_run`. Supports `*` and `prefix/*`. |
-| `filters.draft` | boolean | Optional. Strict match against `pull_request.draft`. |
-| `filters.reviewState` | string \| string[] | Optional. Only for rules whose `event` includes `pull_request_review`. Matches `review.state` (`approved`, `changes_requested`, `commented`, `dismissed`, …; no enum whitelist). Case-insensitive, whitespace trimmed. Missing / non-string state never matches. |
-| `filters.changedLabel` | string \| string[] | Optional. Only for rules whose `event` includes `issues` or `pull_request`; matches the label changed by a `labeled` / `unlabeled` action (`payload.label.name`), **never** the existing `issue.labels` / `pull_request.labels` lists. Case-insensitive. Other actions (`opened`, `closed`, …) never match, even when the payload carries labels. |
-
-All list filters accept a non-empty string or a non-empty string array (OR inside
-the array, AND across filters). Empty arrays, blank strings and non-string
-entries are rejected at parse time — an invalid filter can never silently widen
-a rule into an unconditional match.
-
-Filters are validated strictly before deploy:
-
-- Any key in `filters` other than `conclusion`, `branch`, `draft`, `reviewState`
-  and `changedLabel` is rejected: `routes[i].match.filters.<key> is not a recognized filter`.
-- `reviewState` on a rule whose `event` has no `pull_request_review`, or
-  `changedLabel` on a rule whose `event` has neither `issues` nor `pull_request`
-  (or whose `action` lists only non-`labeled`/`unlabeled` actions), is rejected
-  with the path to the offending field.
-
-Example of the two newer filters:
-
-```json
-{
-  "name": "PR review approved → Feishu",
-  "match": {
-    "repo": ["niuda-dev-hub/*"],
-    "event": ["pull_request_review"],
-    "action": ["submitted"],
-    "filters": { "reviewState": ["approved"], "branch": "main" }
-  },
-  "mention": ["reviewer", "author"],
-  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
-},
-{
-  "name": "Issue label changed to ready/blocked → Feishu",
-  "match": {
-    "repo": ["niuda-dev-hub/*"],
-    "event": ["issues"],
-    "action": ["labeled", "unlabeled"],
-    "filters": { "changedLabel": ["ready", "blocked"] }
-  },
-  "mention": ["assignee"],
-  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000001" }]
-}
-```
-
-Validation is strict: a malformed `ROUTES_JSON` throws a descriptive error that
-is logged by the Worker; the delivery is still stored in `deliveries` for
-inspection rather than silently dropped.
-
-### Review notifications
-
-`pull_request_review` messages include `Repository`, `Reviewer`, `State`
-(`approved` / `changes_requested` / `commented` / `dismissed`), the reviewed
-`Commit` (first 8 chars of `review.commit_id` when present), and a
-`Version mismatch` line when the reviewed commit differs from
-`pull_request.head.sha` — the reader is told to re-check the current head,
-independence and CI on GitHub. Notifications never say a PR is ready to merge.
-A `dismissed` review (approval revoked) is worded as needing re-verification and
-always opens a brand-new Feishu topic (`needsAction: true`). Review/comment
-bodies are never parsed for `@` mentions or conclusions.
-
-### Mentions
-
-Rules can list mention specs in `mention`:
-
-- `actor` — `payload.sender.login` (fallback `payload.actor.login`)
-- `author` — PR / issue / release / comment / review author
-- `assignee` — PR / issue assignee(s)
-- `reviewer` — `requested_reviewer`, `requested_reviewers[]`, or review author
-- any other string — treated as a fixed GitHub login (e.g. `"octocat"`)
-
-Each GitHub login is mapped to a per-channel id in `mentions.logins`
-(lookup is case-insensitive). A mapping value can be a string or an object
-`{ "id": "...", "name": "..." }` (display name), either single or as an array.
-
-If a login has no mapping for that channel, or a spec resolves to nobody
-(e.g. no assignee on the issue), the channel's `mentions.default` list is
-appended instead — a configured mention is never silently dropped. If a rule
-has no `mention` field, nothing is mentioned.
-
-## Channels
-
-| Channel | `target` | Format | Mentions | Credentials |
-| --- | --- | --- | --- | --- |
-| `feishu` | Feishu `chat_id` (`oc_…`) | `post` rich text (`zh_cn` + `en_us`) | Real `at` elements: `{"tag":"at","user_id":"ou_…","user_name":"…"}` — never a plain `@name` string | `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
-| `telegram` | Telegram chat id (`-100…` for groups) | HTML (`parse_mode: "HTML"`), truncated at 4000 chars | `@username` for text ids, `<a href="tg://user?id=…">` for numeric ids | `TELEGRAM_BOT_TOKEN` |
-| `webhook` | Any `https://` URL | `POST` JSON (see below) | `mentions: [{id, name}]` in the JSON body | none; optional `WEBHOOK_HMAC_SECRET` |
-
-Feishu specifics:
-
-- `tenant_access_token` is fetched from
-  `https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal` and
-  cached in module scope until 60 seconds before `expire`.
-- Messages are sent with `msg_type: "post"` to
-  `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id` so
-  mentions are structured `at` elements rendered as real pings, not text.
-
-### Feishu topic threading
-
-Feishu notifications are anchored per **chat × repository × event kind** so
-related events share one topic while different kinds stay separate:
-
-- The event kind (`threadKind`) is computed once from the GitHub payload in
-  `src/render.ts`: `pull_request:<verb>` (`merged` and `closed` are distinct),
-  `issues:<action>`, `workflow_run:<conclusion or status>`,
-  `release:<action>`, `issue_comment:<action>`,
-  `pull_request_review:<action>`, and `<event>:<action ?? "updated">` for
-  anything else.
-- The first message for a `(chat_id, repo, kind)` is posted as a normal new
-  message (`POST /im/v1/messages`); its `data.message_id` is stored in
-  `thread_anchors` (`channel = "feishu"`, `target = chat_id`,
-  `thread_key = <repo>#<threadKind>`). Messages with an empty `repo` or empty
-  `threadKind` are never anchored.
-- Later messages for the same `(chat_id, repo, kind)` are posted as replies
-  under that root: `POST /open-apis/im/v1/messages/{root_message_id}/reply`
-  with `{ "msg_type": "post", "content": …, "reply_in_thread": true }` (same
-  `zh_cn` + `en_us` `post` payload). In a **topic chat** the reply lands in
-  the root's topic, so the group shows one topic per event kind; in a
-  **normal group** the same call appears as a threaded reply under the root.
-- **Action-needed events always open a brand-new topic** and never read, write
-  or delete anchors: `pull_request` `ready_for_review`, `pull_request_review`
-  `dismissed` (approval revoked), and completed `workflow_run` with conclusion
-  `failure` or `timed_out`. Each such event is sent as a new normal root message
-  (`POST /im/v1/messages`).
-- If the reply fails because the root is gone (recalled/deleted), the anchor
-  is deleted, one new root message is sent, and the new `message_id` becomes
-  the anchor (single fallback; if that send also fails the error propagates so
-  the outbox retries).
-- Immediate sends and `scheduled()` outbox retries use the same logic; no
-  extra configuration fields or schema migrations are needed.
-- Anchor bookkeeping failures after a successful send are logged and swallowed
-  (never fail the delivery), so the outbox never retries and duplicates a
-  message.
-
-Generic webhook body (JSON):
-
-```json
-{
-  "delivery_id": "…",
-  "event": "pull_request",
-  "action": "opened",
-  "repo": "niuda-dev-hub/notify-router",
-  "title": "PR #42 opened: Add retry backoff",
-  "text": "PR #42 opened: Add retry backoff\nEvent: pull_request.opened\n…",
-  "url": "https://github.com/…",
-  "mentions": [{ "id": "…", "name": "…" }]
-}
-```
-
-Headers: `X-Notify-Router-Event` (`event` or `event.action`),
-`X-Notify-Router-Delivery`, and — when `WEBHOOK_HMAC_SECRET` is set —
-`X-Notify-Router-Signature: sha256=<hex HMAC-SHA256 of the raw body>`.
-
-Adding a channel is one new file under `src/channels/` exporting a `Channel`
-(`send(target, message)`) plus one line in `src/channels/index.ts`.
-
-## HTTP API
-
-| Method | Path | Response |
-| --- | --- | --- |
-| `POST` | `/gh` | `200 {"status":"accepted","delivery_id":"…"}`, `200 {"status":"duplicate",…}`, `200 {"status":"pong"}` for `ping`, `401 {"error":"invalid_signature"}`, `400` for missing delivery/event or invalid JSON, `500` if the secret or D1 is unavailable |
-| `GET` | `/health` | `200 {"ok":true,"service":"notify-router"}` |
-
-## State and retries (D1)
-
-`migrations/0001_init.sql` creates:
-
-- `deliveries` — `delivery_id` (PK), `event`, `action`, `repo`, `payload`,
-  `received_at`. Dedupe + audit.
-- `outbox` — `id`, `delivery_id`, `channel`, `target`, `payload`, `status`,
-  `attempts`, `last_error`, `next_attempt_at`, `created_at`. The rendered
-  message (including resolved mentions) is stored in `payload`, so a retry
-  sends exactly the same notification.
-
-`migrations/0002_thread_anchors.sql` adds:
-
-- `thread_anchors` — primary key `(channel, target, thread_key)`,
-  `root_message_id`, `created_at`, `updated_at`. Currently used by the Feishu
-  channel (`channel = "feishu"`, `target = chat_id`,
-  `thread_key = <repo>#<event kind>`) to send later messages as thread replies
-  under the first root message.
-
-Outbox status machine:
-
-```
-pending ──send ok──▶ sent
-   │
-   └─send fails─▶ failed ──retry ok──▶ sent
-                    │
-                    └─attempts >= OUTBOX_MAX_ATTEMPTS──▶ dead
-```
-
-- `attempts` counts every attempt (including successful ones).
-- Backoff after failure: `60s * 2^(attempts-1)`, capped at 1 hour
-  (60s, 120s, 240s, …).
-- `scheduled()` runs every 5 minutes (`crons = ["*/5 * * * *"]`), picks up to
-  100 due `pending`/`failed` rows (`next_attempt_at <= now`), and retries them.
-  `pending` rows left behind by an interrupted `waitUntil()` are picked up too.
-- `dead` rows are kept for inspection and never retried.
-
-## Non-goals (v1)
-
-- No management UI, no rule editor, no admin API.
-- No KV, no Cloudflare Queues, no Durable Objects.
-- No sources other than GitHub webhooks.
-- No deployment or CI triggering (free Actions minutes are not spent on this
-  project; there is no workflow in the repository).
-- No real chat ids, open_ids, webhook secrets or tokens in the repository —
-  `routes.example.json` uses fake ids only.
-- No inbound reply handling (one-way notifications).
+- 不做管理界面、规则编辑器、管理 API。
+- 不用 KV、Cloudflare Queues、Durable Objects。
+- 除 GitHub webhook 之外没有别的来源。
+- 不触发部署或 CI（本项目不消耗免费 Actions 分钟，仓库里没有 workflow）。
+- 仓库里不放真实 chat id、open_id、webhook secret 或 token —— `routes.example.json` 只用假 ID。
+- 不处理入站回复（单向通知）。
 
 ## License
 

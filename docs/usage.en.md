@@ -1,0 +1,652 @@
+English | [简体中文](usage.md)
+
+# Usage guide
+
+How to write rules, use @ mentions, how Feishu topic anchoring works, the HTTP
+API and D1 tables, and how to inspect the outbox when troubleshooting. For
+from-scratch deployment see [deploy.en.md](deploy.en.md); for the overview see
+[README.en.md](../README.en.md).
+
+All ids and domains in this document are fake (`oc_000…`, `ou_000…`,
+`https://example.com/…`).
+
+## 1. Concepts and lifecycle
+
+One GitHub delivery travels through the Worker like this:
+
+```
+GitHub POST /gh
+  │
+  ├─ verify: X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(GITHUB_WEBHOOK_SECRET, raw body bytes)
+  │    fail → 401 {"error":"invalid_signature"}, nothing is written
+  │
+  ├─ ping → 200 {"status":"pong"} (no database access, ROUTES_JSON not needed)
+  │
+  ├─ dedupe: INSERT OR IGNORE X-GitHub-Delivery into deliveries
+  │    already present → 200 {"status":"duplicate"}, nothing else happens
+  │
+  ├─ immediately return 200 {"status":"accepted","delivery_id":"…"}
+  │
+  └─ in ctx.waitUntil() (response already sent):
+       parse ROUTES_JSON → match rules (repo / event / action / filters)
+       → for each matched rule × each channel: resolve @ mentions → render message
+       → insert outbox row (status=pending, attempts=0) → try sending once immediately
+           success → outbox: sent, attempts=1
+           failure → outbox: failed, attempts=1, next_attempt_at = now + backoff
+
+cron scheduled() (*/5 * * * *)
+  → select up to 100 due rows (status IN (pending, failed) AND next_attempt_at <= now)
+  → retry each row
+       success → sent
+       failure with attempts < OUTBOX_MAX_ATTEMPTS → failed + backoff
+       failure with attempts >= OUTBOX_MAX_ATTEMPTS → dead (kept for inspection, never retried)
+```
+
+Key points:
+
+- **Signature verification uses the raw body bytes**, not the parsed and
+  re-serialised JSON.
+- **The dedupe key is `X-GitHub-Delivery`.** GitHub keeps the header identical
+  on a redelivery, so redelivering never produces a duplicate notification.
+- **No matching rule is not an error**: `deliveries` has the row, `outbox` is
+  empty, no log error.
+- **Invalid `ROUTES_JSON`**: `processDelivery` throws, the Worker catches it in
+  `waitUntil` and logs `notify-router: delivery processing failed` +
+  `invalid ROUTES_JSON: <field path>`; the delivery is already stored in
+  `deliveries` for inspection, never silently dropped.
+- **Messages are rendered when written to the outbox** (including resolved @
+  mentions), so a retry sends exactly the same content as the first attempt.
+- **Leftover `pending` rows** (from an interrupted `waitUntil`) are picked up and
+  retried by cron too.
+
+## 2. Full `ROUTES_JSON` schema
+
+Rules live **only** in the `ROUTES_JSON` secret (a single secret is capped at
+5.1 kB, see [deploy.en.md](deploy.en.md#33-the-51-kb-limit-on-routes_json)).
+`routes.example.json` is a template with fake ids and is never loaded at
+runtime.
+
+```json
+{
+  "mentions": {
+    "logins": {
+      "octocat": { "feishu": "ou_00000000000000000000000000000000", "telegram": "octocat_demo" }
+    },
+    "default": {
+      "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
+      "telegram": ["oncall_demo"]
+    }
+  },
+  "routes": [
+    {
+      "name": "PR ready for review → Feishu",
+      "match": {
+        "repo": ["example-org/*"],
+        "event": ["pull_request"],
+        "action": ["opened", "ready_for_review"],
+        "filters": { "draft": false, "branch": "main" }
+      },
+      "mention": ["author", "reviewer"],
+      "channels": [
+        { "type": "feishu", "target": "oc_00000000000000000000000000000000" },
+        { "type": "telegram", "target": "-1000000000000" },
+        { "type": "webhook", "target": "https://example.com/hooks/notify-router" }
+      ]
+    }
+  ]
+}
+```
+
+### 2.1 Top-level fields
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `routes` | array | yes | Non-empty. Evaluated in order; **every matching rule fires** (not just the first). |
+| `routes[].name` | string | no | Label kept by the parser; currently does not participate in matching, sending or logging. |
+| `routes[].match` | object | yes | Matching conditions, see 2.2. |
+| `routes[].mention` | string \| string[] | no | Mention specs, see section 4. Omit to mention nobody. |
+| `routes[].channels` | array | yes | Non-empty. Each item `{ "type": "feishu" \| "telegram" \| "webhook", "target": "<non-empty string>" }`. |
+| `mentions` | object | no | `logins` and `default` maps, see section 4. |
+
+### 2.2 `match`
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `repo` | string \| string[] | yes | Non-empty. `owner/name` (exact), `owner/*` (prefix), `*` (any). Taken from `payload.repository.full_name`. |
+| `event` | string \| string[] | yes | Non-empty. Event name from `X-GitHub-Event`: `pull_request`, `issues`, `workflow_run`, `push`, `release`, `issue_comment`, `pull_request_review`, … Exact match (case-sensitive). |
+| `action` | string \| string[] | no | Matches `payload.action`; omit to match any action. |
+| `filters` | object | no | Extra filters; only 5 keys are accepted, see 2.3. |
+
+### 2.3 `filters` (five keys)
+
+| Key | Type | Value source | Applicable events | Action restriction | Case / normalisation |
+| --- | --- | --- | --- | --- | --- |
+| `conclusion` | string \| string[] | `workflow_run.conclusion`, else `check_run.conclusion` | any (typically `workflow_run`) | none | exact (case-sensitive). A payload without a conclusion **never matches** |
+| `branch` | string \| string[] | see below | any | none | exact, supports `*` and `prefix/*`. No branch in payload **never matches** |
+| `draft` | boolean | `pull_request.draft` | any (typically `pull_request`) | none | strict boolean equality; missing `draft` (`undefined`) **never matches** |
+| `reviewState` | string \| string[] | `payload.review.state` | rule `event` must include `pull_request_review` | none | case-insensitive, trimmed on both sides; missing / blank / non-string **never matches**; no enum whitelist (`approved`, `changes_requested`, `commented`, `dismissed`, … compared literally) |
+| `changedLabel` | string \| string[] | `payload.label.name` (**the label changed by this event only**, never `issue.labels` / `pull_request.labels`) | rule `event` must include `issues` or `pull_request` | if the rule lists `action`, it must include `labeled` or `unlabeled` | case-insensitive, trimmed on both sides; missing / blank / non-string `label.name` **never matches** |
+
+Where `branch` comes from (`eventBranch`):
+
+1. `pull_request.base.ref` if present (PR events compare the **base** branch, not
+   the head branch);
+2. else `ref` with the `refs/heads/` prefix stripped (`push` events);
+3. else `workflow_run.head_branch`;
+4. else `undefined`, and a rule with a `branch` filter does not match.
+
+General list-filter rules:
+
+- A list may be a single non-empty string or a non-empty array of strings;
+  **OR inside the array, AND across filters**.
+- Empty arrays, empty strings, blank strings and non-string entries are rejected
+  at parse time (with the field path) so a typo can never silently turn a rule
+  into an unconditional match.
+- At runtime an empty list (only reachable by bypassing the parser) is treated
+  as "never matches", never as a wildcard.
+
+Two extra runtime rules for `changedLabel` (mirroring the parse-time checks):
+
+- Only actions `labeled` and `unlabeled` can match; `opened`, `closed`, … never
+  match even when the payload carries `label` or `issue.labels`.
+- `unlabeled` **only matches when the rule explicitly lists `unlabeled` in
+  `match.action`**; a rule with only `["labeled"]` is not triggered by removing a
+  label. With no `action` field at all, `labeled` matches and `unlabeled` does
+  not.
+
+### 2.4 Strict validation and errors
+
+`parseConfig` throws `Error("invalid ROUTES_JSON: …")` with the field path for
+any invalid input:
+
+| Case | Example error |
+| --- | --- |
+| empty `ROUTES_JSON` | `invalid ROUTES_JSON: ROUTES_JSON is empty` |
+| not valid JSON / top level not an object / no `routes` | `… not valid JSON (…)` / `… top level must be an object` / `… \`routes\` must be an array` |
+| `match` not an object, empty `repo` / `event` | `routes[0].match must be an object`, `routes[0].match.repo must be a non-empty string or string[]` |
+| unknown key in `filters` | `routes[1].match.filters.review_states is not a recognized filter (allowed: conclusion, branch, draft, reviewState, changedLabel)` |
+| list filter empty array / empty string / blank / non-string | `routes[0].match.filters.changedLabel must not be an empty array`, `routes[0].match.filters.changedLabel[1] must not be empty or blank` |
+| `draft` not a boolean | `routes[0].match.filters.draft must be a boolean` |
+| `reviewState` on a rule not listening to `pull_request_review` | `routes[1].match.filters.reviewState requires match.event to include pull_request_review` |
+| `changedLabel` on a rule not listening to `issues` / `pull_request` | `routes[0].match.filters.changedLabel requires match.event to include issues or pull_request` |
+| `changedLabel` with an `action` list that can never be `labeled`/`unlabeled` | `routes[0].match.filters.changedLabel requires match.action to include labeled or unlabeled` |
+| empty `channels` / unknown channel type / empty `target` | `routes[0].channels must be a non-empty array`, `routes[0].channels[0].type must be one of feishu, telegram, webhook` |
+| `mention` not a string or string[] | `routes[0].mention must be a string or string[]` |
+
+Note that the parse-time checks for `reviewState` / `changedLabel` only look at
+whether the rule's `event` list **includes** an applicable event; a rule may
+listen to several events (e.g. `event: ["issues", "pull_request"]` +
+`changedLabel`), and at runtime only the applicable events can match.
+
+## 3. Recipes
+
+Every snippet below can be pasted into the `routes` array (replace the ids and
+`repo` with your own). A complete parseable example lives in
+[routes.example.json](../routes.example.json).
+
+### 3.1 PR opened / ready_for_review (non-draft, base main)
+
+```json
+{
+  "name": "PR ready for review → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["pull_request"],
+    "action": ["opened", "ready_for_review", "reopened"],
+    "filters": { "draft": false, "branch": "main" }
+  },
+  "mention": ["author", "reviewer"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+}
+```
+
+`ready_for_review` opens a brand-new topic (see section 5); `opened` uses
+regular topic anchoring.
+
+### 3.2 CI failure (workflow_run)
+
+```json
+{
+  "name": "CI failures on main → Telegram + webhook",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["workflow_run"],
+    "action": ["completed"],
+    "filters": { "conclusion": ["failure", "timed_out"], "branch": "main" }
+  },
+  "mention": ["actor", "octocat"],
+  "channels": [
+    { "type": "telegram", "target": "-1000000000000" },
+    { "type": "webhook", "target": "https://example.com/hooks/notify-router" }
+  ]
+}
+```
+
+A completed run with conclusion `failure` or `timed_out` opens a new topic (see
+section 5).
+
+### 3.3 Issue label changed
+
+```json
+{
+  "name": "Issue label changed to ready/blocked → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["issues"],
+    "action": ["labeled", "unlabeled"],
+    "filters": { "changedLabel": ["ready", "blocked"] }
+  },
+  "mention": ["assignee"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000001" }]
+}
+```
+
+Only the label added/removed by this event counts; a `ready` label already on
+the issue is not picked up by some other label event. To react to adding only,
+use `"action": ["labeled"]`.
+
+### 3.4 PR review approved / dismissed
+
+```json
+{
+  "name": "PR review approved → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["pull_request_review"],
+    "action": ["submitted"],
+    "filters": { "reviewState": ["approved"], "branch": "main" }
+  },
+  "mention": ["reviewer", "author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+},
+{
+  "name": "PR review dismissed (approval revoked) → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["pull_request_review"],
+    "action": ["dismissed"]
+  },
+  "mention": ["author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+}
+```
+
+- To also receive `changes_requested`, write
+  `"reviewState": ["approved", "changes_requested"]`.
+- `action: ["dismissed"]` is enough for dismissal; the renderer treats
+  `action === "dismissed"` or `review.state === "dismissed"` as a revoked
+  approval (add `"filters": { "reviewState": "dismissed" }` if you want it
+  stricter).
+- A `dismissed` event opens a new topic and sets `needsAction` (see section 5).
+
+What a review message contains (`src/render.ts`):
+
+- Title: `Review <state> on PR #<n>: <title>`; on dismissal:
+  `Review dismissed on PR #<n> — re-verify before acting: <title>`.
+- Lines: `Repository`, `Reviewer`, `State` (`approved` / `changes_requested` /
+  `commented` / `dismissed`), `Commit` (first 8 chars of `review.commit_id`,
+  when present), and `Next` or `Action` (telling the reader to verify the
+  current head, independence and CI on GitHub).
+- When `review.commit_id` differs from `pull_request.head.sha`, an extra line:
+  `Version mismatch: reviewed <8 chars>, PR head is <8 chars> — re-check before acting`.
+- Messages **never say a PR is ready to merge**; review and comment bodies are
+  **never parsed** for @ mentions or conclusions.
+
+### 3.5 Release
+
+```json
+{
+  "name": "Release published → Feishu",
+  "match": {
+    "repo": ["example-org/*"],
+    "event": ["release"],
+    "action": ["published"]
+  },
+  "mention": ["author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+}
+```
+
+### 3.6 Push to main
+
+```json
+{
+  "name": "Push to main → Telegram",
+  "match": {
+    "repo": ["example-org/example-repo"],
+    "event": ["push"],
+    "filters": { "branch": "main" }
+  },
+  "mention": ["actor"],
+  "channels": [{ "type": "telegram", "target": "-1000000000000" }]
+}
+```
+
+`push` has no `action`, so don't write one. The message carries the branch, the
+commit count, the pusher and the first line of the last commit message.
+
+## 4. @ Mentions
+
+### 4.1 `mention` specs in a rule
+
+`routes[].mention` is a string or an array of strings; each spec expands into
+GitHub logins:
+
+| Spec | Source (all collected, in order) |
+| --- | --- |
+| `actor` | `payload.sender.login`, then `payload.actor.login` |
+| `author` | `login` of `pull_request.user`, `issue.user`, `release.author`, `comment.user`, `review.user`, `discussion.user` |
+| `assignee` | `login` of `pull_request.assignee` and `pull_request.assignees[]`, `issue.assignee` and `issue.assignees[]` |
+| `reviewer` | `requested_reviewer.login`, `pull_request.requested_reviewers[].login`, `pull_request.review.user.login`, `review.user.login` |
+| any other string | treated as a fixed GitHub login (e.g. `"octocat"`) |
+
+Spec keywords are case-insensitive (`"Actor"` equals `"actor"`); fixed logins
+are used literally (trimmed). Expansion results are deduped in order of
+appearance.
+
+### 4.2 `mentions.logins` mapping
+
+```json
+"mentions": {
+  "logins": {
+    "octocat": {
+      "feishu": "ou_00000000000000000000000000000000",
+      "telegram": "octocat_demo"
+    },
+    "reviewer-demo": {
+      "feishu": [{ "id": "ou_00000000000000000000000000000001", "name": "Reviewer Demo" }],
+      "telegram": "-1001"
+    }
+  }
+}
+```
+
+- Login lookup is **case-insensitive** (`Bob` finds `bob`).
+- Each channel value may be a single string id, a single `{ "id": "…", "name": "…" }`
+  object, or an array of those.
+- A string id gets the login as its display name; an object without `name`
+  also falls back to the login.
+- Channel meaning:
+  - `feishu`: `id` is an open_id (`ou_…`), rendered as a real `at` element in
+    `post`: `{"tag":"at","user_id":"…","user_name":"…"}`.
+  - `telegram`: a numeric id (optionally negative, group/user numeric id)
+    renders as `<a href="tg://user?id=…">name</a>`; any other string renders as
+    `@id` (a leading `@` is stripped).
+  - `webhook`: `{id, name}` goes into the JSON `mentions` array as-is.
+
+### 4.3 `mentions.default` fallback
+
+```json
+"mentions": {
+  "default": {
+    "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
+    "telegram": ["oncall_demo"]
+  }
+}
+```
+
+Fallback rules:
+
+- A rule with no `mention` (or an empty array) → **nobody is mentioned**, no
+  fallback.
+- A rule with `mention`: if any of the following happens, that channel's
+  `mentions.default` entries are appended to the result (anything already
+  resolved is kept):
+  - a login has no mapping for that channel in `mentions.logins`;
+  - a spec resolves to nobody (e.g. an issue with no assignee, a PR with no
+    requested reviewer).
+- The final list is deduped by `id`, keeping order.
+- If the channel has neither a mapping nor a `default` → that channel ends up
+  with no mentions (no error).
+
+## 5. Feishu topic anchoring
+
+Feishu messages are anchored per **chat (chat_id) × repository (repo) × event
+kind (threadKind)**: events of the same kind reply under the first message's
+topic, different kinds stay separate.
+
+### 5.1 `threadKind` rules (`eventThreading` in `src/render.ts`)
+
+| Event | `threadKind` | Notes |
+| --- | --- | --- |
+| `pull_request` | `pull_request:<verb>` | `verb`: for `closed`, split by `pull_request.merged` into `merged` / `closed`; otherwise `action`; `updated` when no action |
+| `issues` | `issues:<action>` | `issues:updated` when no action |
+| `workflow_run` | `workflow_run:<conclusion or status or updated>` | `workflow_run.conclusion` first, else `workflow_run.status` |
+| `release` | `release:<action>` | `release:updated` when no action |
+| `issue_comment` | `issue_comment:<action>` | |
+| `pull_request_review` | `pull_request_review:<action>` | `pull_request_review:updated` when no action |
+| anything else | `<event>:<action or updated>` | e.g. `push:updated`, `watch:started` |
+
+Messages with an empty `repo` or empty `threadKind` are **never anchored**
+(always a new message).
+
+### 5.2 Anchoring flow
+
+- No anchor for `(chat_id, repo, kind)` yet → post a normal new message
+  (`POST /im/v1/messages?receive_id_type=chat_id`) and store the returned
+  `data.message_id` in `thread_anchors` (`channel = "feishu"`,
+  `target = chat_id`, `thread_key = <repo>#<threadKind>`).
+- Anchor exists → post a reply:
+  `POST /open-apis/im/v1/messages/{root_message_id}/reply` with body
+  `{ "msg_type": "post", "content": …, "reply_in_thread": true }`. In a **topic
+  chat** the reply lands in the root's topic; in a **normal group** it appears
+  as a threaded reply under the root.
+- Immediate sends (`waitUntil`) and `scheduled()` retries use the same logic; no
+  extra configuration or migration needed.
+
+### 5.3 `needsAction`: always a new topic
+
+The following messages carry `needsAction: true` and **always post a new root
+message without reading, writing or deleting `thread_anchors` at all**:
+
+- `pull_request` `ready_for_review`
+- `pull_request_review` `dismissed` (approval revoked)
+- `workflow_run` whose `workflow_run.conclusion` is `failure` or `timed_out`
+  (GitHub only carries a conclusion once the run completes)
+
+(`workflow_run` with other conclusions such as `success` is still anchored
+normally under `workflow_run:<conclusion>`.)
+
+### 5.4 Fallback when an anchor is stale
+
+- If the reply fails (root message recalled/deleted, …) → delete the anchor →
+  post one new root message → store the new `message_id` as the anchor (a single
+  fallback). If that new root send also fails, the error propagates so the
+  outbox retries.
+- Anchor bookkeeping failures after a successful send are logged and swallowed
+  (never fail the delivery, so the outbox never retries and duplicates a
+  message).
+- An anchor lookup failure (D1 error) is treated as "no anchor" and a new root
+  message is posted.
+
+## 6. HTTP API
+
+| Method | Path | Response |
+| --- | --- | --- |
+| `POST` | `/gh` | `200 {"status":"accepted","delivery_id":"…"}`; `200 {"status":"duplicate","delivery_id":"…"}`; `200 {"status":"pong"}` (`ping`); `401 {"error":"invalid_signature"}`; `400 {"error":"missing_event"}` / `{"error":"missing_delivery"}` / `{"error":"invalid_json"}`; `500 {"error":"webhook_secret_not_configured"}` / `{"error":"storage_unavailable"}` |
+| `GET` | `/health` | `200 {"ok":true,"service":"notify-router"}` |
+| anything else | any | `404 {"error":"not_found"}` (only `POST /gh` and `GET /health` are handled) |
+
+`POST /gh` request headers:
+
+| Header | Required | Notes |
+| --- | --- | --- |
+| `X-Hub-Signature-256` | yes | `sha256=<64 hex>`, HMAC-SHA256(GITHUB_WEBHOOK_SECRET, raw body bytes) |
+| `X-GitHub-Event` | yes | Event name; `ping` answers pong |
+| `X-GitHub-Delivery` | yes (except `ping`) | Dedupe key |
+
+All responses are `Content-Type: application/json; charset=utf-8`.
+
+## 7. Channels and the generic webhook payload
+
+| Channel | `target` | Format | Mentions | Credentials |
+| --- | --- | --- | --- | --- |
+| `feishu` | Feishu `chat_id` (`oc_…`) | `post` rich text; `content` carries both `zh_cn` and `en_us` (same body) | Real `at` elements `{"tag":"at","user_id":"ou_…","user_name":"…"}` | `FEISHU_APP_ID`, `FEISHU_APP_SECRET` |
+| `telegram` | Telegram chat id (groups `-100…`) | `sendMessage`, `parse_mode: "HTML"`, `disable_web_page_preview: true`, truncated at 4000 chars | text id → `@username`, numeric id → `<a href="tg://user?id=…">` | `TELEGRAM_BOT_TOKEN` |
+| `webhook` | Any `https://` URL | `POST` JSON (see below) | `mentions: [{id, name}]` in the JSON body | none; optional `WEBHOOK_HMAC_SECRET` |
+
+Feishu specifics:
+
+- `tenant_access_token` is fetched from
+  `https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal`,
+  cached per `app_id` in module scope and refreshed 60 seconds before expiry.
+- The message body is a `post`: title row, one row per line, a URL link row
+  (`a` element), and a mentions row last; the `title` field is also set to the
+  message title.
+- A failed send (non-2xx or `code !== 0`) throws so the outbox retries.
+
+Telegram specifics: bold title, HTML-escaped lines (`& < > "`), URL on its own
+line; a failed send (non-2xx or `ok !== true`) throws so the outbox retries.
+
+### 7.1 Generic webhook payload
+
+```json
+{
+  "delivery_id": "…",
+  "event": "pull_request",
+  "action": "opened",
+  "repo": "example-org/example-repo",
+  "title": "PR #42 opened: Add retry backoff",
+  "text": "PR #42 opened: Add retry backoff\nEvent: pull_request.opened\nRepository: example-org/example-repo\n…",
+  "url": "https://github.com/example-org/example-repo/pull/42",
+  "mentions": [{ "id": "…", "name": "…" }]
+}
+```
+
+- `text` is `title` + all `lines` joined with `\n`.
+- When there is no action the `action` field is omitted (JSON drops
+  `undefined`); same for `url`.
+- Request headers:
+  - `Content-Type: application/json; charset=utf-8`
+  - `User-Agent: notify-router/1.0`
+  - `X-Notify-Router-Event`: `<event>.<action>` when there is an action, else
+    `<event>`
+  - `X-Notify-Router-Delivery`: delivery id
+  - `X-Notify-Router-Signature`: only when `WEBHOOK_HMAC_SECRET` is set, value
+    `sha256=<hex HMAC-SHA256(secret, raw body)>`
+- A non-2xx downstream response throws (the error carries the status code and
+  the first 200 chars of the response body) so the outbox retries.
+
+## 8. D1 tables
+
+`migrations/0001_init.sql`:
+
+- `deliveries`: `delivery_id` (PK), `event`, `action`, `repo`, `payload` (raw
+  payload JSON string), `received_at`. Dedupe + audit.
+- `outbox`: `id` (autoincrement PK), `delivery_id`, `channel`, `target`,
+  `payload` (rendered `NotifyMessage` JSON including resolved mentions),
+  `status`, `attempts`, `last_error`, `next_attempt_at`, `created_at`. Indexes
+  `idx_outbox_due (status, next_attempt_at)` and
+  `idx_outbox_delivery (delivery_id)`.
+
+`migrations/0002_thread_anchors.sql`:
+
+- `thread_anchors`: primary key `(channel, target, thread_key)`,
+  `root_message_id`, `created_at`, `updated_at`. Currently used by the Feishu
+  channel (`channel = "feishu"`, `target = chat_id`,
+  `thread_key = <repo>#<threadKind>`).
+
+Outbox state machine:
+
+```
+pending ──send ok──▶ sent
+   │
+   └─send fails─▶ failed ──retry ok──▶ sent
+                    │
+                    └─attempts >= OUTBOX_MAX_ATTEMPTS──▶ dead
+```
+
+- `attempts` counts every attempt (including the successful one); a successful
+  first send is `attempts = 1`.
+- Backoff after failure: `60s × 2^(attempts-1)`, capped at 1 hour (60s, 120s,
+  240s, …).
+- `scheduled()` runs every 5 minutes (`crons = ["*/5 * * * *"]`), picks up to
+  100 due rows (`status IN ('pending','failed') AND next_attempt_at <= now`)
+  and retries them; `pending` rows left behind by an interrupted `waitUntil()`
+  are picked up too.
+- `dead` rows are kept for inspection and never retried.
+- A non-positive or unset `OUTBOX_MAX_ATTEMPTS` falls back to 5.
+
+## 9. Inspecting D1 when troubleshooting
+
+Command templates (`--remote` targets the production DB; use `--local` for
+local development):
+
+```bash
+# last 10 deliveries
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT delivery_id, event, action, repo, received_at FROM deliveries ORDER BY received_at DESC LIMIT 10"
+
+# outbox rows for one delivery
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT id, channel, target, status, attempts, last_error, next_attempt_at FROM outbox WHERE delivery_id = 'd-example' ORDER BY id"
+
+# rows that are not sent (failed / pending / dead)
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT id, delivery_id, channel, target, status, attempts, last_error, next_attempt_at FROM outbox WHERE status != 'sent' ORDER BY id DESC LIMIT 20"
+
+# dead rows
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT id, delivery_id, channel, target, attempts, last_error, created_at FROM outbox WHERE status = 'dead' ORDER BY id DESC LIMIT 20"
+
+# anchors for one chat
+npx wrangler d1 execute notify-router --remote \
+  --command "SELECT channel, target, thread_key, root_message_id, updated_at FROM thread_anchors WHERE target = 'oc_00000000000000000000000000000000'"
+```
+
+Common actions:
+
+- **Retry a `dead` row**: fix the cause (credentials / downstream / chat id),
+  then reset the row to a retryable state; the next cron run retries it:
+
+  ```bash
+  npx wrangler d1 execute notify-router --remote \
+    --command "UPDATE outbox SET status = 'failed', attempts = 0, last_error = NULL, next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = 123"
+  ```
+
+- **Retry without waiting for the backoff**: set `next_attempt_at` to a past
+  time (`strftime('%Y-%m-%dT%H:%M:%fZ','now')`); the next cron tick picks it up.
+  `next_attempt_at` uses UTC ISO strings (`YYYY-MM-DDTHH:MM:SS.sssZ`), the same
+  format as `toISOString()` in the code.
+- **Cleanup**: `dead` rows or old `deliveries` can be deleted directly
+  (`DELETE FROM outbox WHERE status = 'dead' AND id = 123`) without affecting
+  other rows; deleting a `deliveries` row makes a redelivery with the same
+  `X-GitHub-Delivery` count as a new delivery.
+- **Re-send a delivery**: a GitHub Redeliver (same `X-GitHub-Delivery`) is
+  ignored by dedupe; to replay locally, delete that `deliveries` row and
+  Redeliver from GitHub, or replay the request with a new `X-GitHub-Delivery`.
+
+## 10. Adding a new channel
+
+A new channel is **one file + one registration line** (plus the type
+declaration):
+
+1. Create `src/channels/<name>.ts` exporting a factory `(env: Env) => Channel`:
+
+   ```ts
+   import type { Channel, Env, NotifyMessage } from "../types";
+
+   export function myChannel(env: Env): Channel {
+     return {
+       type: "my" as Channel["type"],
+       async send(target: string, message: NotifyMessage): Promise<void> {
+         // call downstream with env.<YOUR_CREDENTIAL>; throw on non-2xx / API error (the outbox retries)
+       },
+     };
+   }
+   ```
+
+   `send(target, message)` receives a `NotifyMessage` with `deliveryId`,
+   `event`, `action`, `repo`, `title`, `lines`, `url`, `mentions` (already
+   resolved for this channel as `{id, name}[]`), `threadKind` and `needsAction`.
+2. Register one line in `FACTORIES` in `src/channels/index.ts`:
+   `my: myChannel,` (and add the matching line in `createChannels` for
+   consistency).
+3. In `src/types.ts` add `"my"` to `ChannelType` and `CHANNEL_TYPES` (that list
+   validates `channels[].type` in `ROUTES_JSON`), and add the credential field
+   to the `Env` interface.
+4. Configure the credential at deploy time with `npx wrangler secret put <NAME>`
+   (see [deploy.en.md](deploy.en.md)).
+
+No changes to routing, rendering, the outbox or migrations are needed — they
+are all channel-agnostic.
