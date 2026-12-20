@@ -101,7 +101,7 @@ runtime.
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `routes` | array | yes | Non-empty. Evaluated in order; **every matching rule fires** (not just the first). |
+| `routes` | array | yes | Required. An empty array `[]` is accepted but matches nothing. Evaluated in order; **every matching rule fires** (not just the first). |
 | `routes[].name` | string | no | Label kept by the parser; currently does not participate in matching, sending or logging. |
 | `routes[].match` | object | yes | Matching conditions, see 2.2. |
 | `routes[].mention` | string \| string[] | no | Mention specs, see section 4. Omit to mention nobody. |
