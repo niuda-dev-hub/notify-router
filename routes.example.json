@@ -62,6 +62,37 @@
       "channels": [
         { "type": "feishu", "target": "oc_00000000000000000000000000000001" }
       ]
+    },
+    {
+      "name": "PR review approved → Feishu",
+      "match": {
+        "repo": ["niuda-dev-hub/*"],
+        "event": ["pull_request_review"],
+        "action": ["submitted"],
+        "filters": {
+          "reviewState": ["approved"],
+          "branch": "main"
+        }
+      },
+      "mention": ["reviewer", "author"],
+      "channels": [
+        { "type": "feishu", "target": "oc_00000000000000000000000000000000" }
+      ]
+    },
+    {
+      "name": "Issue label changed to ready/blocked → Feishu",
+      "match": {
+        "repo": ["niuda-dev-hub/*"],
+        "event": ["issues"],
+        "action": ["labeled", "unlabeled"],
+        "filters": {
+          "changedLabel": ["ready", "blocked"]
+        }
+      },
+      "mention": ["assignee"],
+      "channels": [
+        { "type": "feishu", "target": "oc_00000000000000000000000000000001" }
+      ]
     }
   ]
 }

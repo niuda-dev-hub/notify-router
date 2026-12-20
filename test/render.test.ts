@@ -65,6 +65,106 @@ describe("eventThreading", () => {
   });
 });
 
+describe("pull_request_review rendering", () => {
+  const SHA_OLD = "1111111111111111111111111111111111111111";
+  const SHA_HEAD = "2222222222222222222222222222222222222222";
+
+  function reviewPayload(state: string, opts: { commitId?: string; headSha?: string; body?: string; action?: string } = {}) {
+    const review: Record<string, unknown> = {
+      state,
+      user: { login: "bob" },
+      html_url: "https://github.com/niuda-dev-hub/notify-router/pull/42#pullrequestreview-1",
+    };
+    if (opts.commitId) review.commit_id = opts.commitId;
+    if (opts.body) review.body = opts.body;
+    return {
+      action: opts.action ?? "submitted",
+      review,
+      pull_request: {
+        number: 42,
+        title: "Add retry backoff",
+        html_url: "https://github.com/niuda-dev-hub/notify-router/pull/42",
+        head: opts.headSha ? { sha: opts.headSha } : {},
+      },
+      repository: { full_name: REPO },
+      sender: { login: "bob" },
+    };
+  }
+
+  it("includes repository, PR number/link, reviewer, state and commit lines", () => {
+    const msg = render("pull_request_review", "submitted", reviewPayload("approved", { commitId: SHA_OLD }));
+    const text = [msg.title, ...msg.lines].join("\n");
+    expect(msg.lines).toContain(`Repository: ${REPO}`);
+    expect(msg.lines).toContain("Reviewer: bob");
+    expect(msg.lines).toContain("State: approved");
+    expect(msg.lines).toContain("Commit: 11111111");
+    expect(msg.title).toContain("PR #42");
+    expect(msg.title).toContain("approved");
+    expect(msg.url).toBe("https://github.com/niuda-dev-hub/notify-router/pull/42#pullrequestreview-1");
+    expect(text).not.toContain("Version mismatch");
+  });
+
+  it("flags a version mismatch when the reviewed commit differs from the PR head", () => {
+    const msg = render("pull_request_review", "submitted", reviewPayload("approved", { commitId: SHA_OLD, headSha: SHA_HEAD }));
+    const mismatch = msg.lines.find((l) => l.startsWith("Version mismatch:"));
+    expect(mismatch).toBeDefined();
+    expect(mismatch).toContain("11111111");
+    expect(mismatch).toContain("22222222");
+  });
+
+  it("omits the version mismatch line when the reviewed commit equals the PR head", () => {
+    const msg = render("pull_request_review", "submitted", reviewPayload("approved", { commitId: SHA_HEAD, headSha: SHA_HEAD }));
+    expect(msg.lines.some((l) => l.includes("Version mismatch"))).toBe(false);
+    expect(msg.lines).toContain("Commit: 22222222");
+  });
+
+  it("omits Commit and mismatch lines when review.commit_id is absent", () => {
+    const msg = render("pull_request_review", "submitted", reviewPayload("approved", { headSha: SHA_HEAD }));
+    expect(msg.lines.some((l) => l.startsWith("Commit:"))).toBe(false);
+    expect(msg.lines.some((l) => l.includes("Version mismatch"))).toBe(false);
+  });
+
+  it("renders dismissed as a revoked approval that needs re-verification and opens a new topic", () => {
+    const msg = render("pull_request_review", "dismissed", reviewPayload("dismissed", { action: "dismissed" }));
+    expect(msg.title).toMatch(/dismissed/i);
+    expect(msg.title).toMatch(/re-verify/i);
+    expect(msg.lines).toContain("State: dismissed");
+    expect(msg.lines.join("\n")).toMatch(/revoked/i);
+    expect(msg.needsAction).toBe(true);
+    expect(eventThreading("pull_request_review", "dismissed", reviewPayload("dismissed")).needsAction).toBe(true);
+    expect(eventThreading("pull_request_review", "dismissed", reviewPayload("dismissed")).threadKind).toBe(
+      "pull_request_review:dismissed",
+    );
+    expect(eventThreading("pull_request_review", "submitted", reviewPayload("approved")).needsAction).toBe(false);
+  });
+
+  it("never says the PR is ready to merge", () => {
+    for (const state of ["approved", "changes_requested", "commented", "dismissed"]) {
+      const action = state === "dismissed" ? "dismissed" : "submitted";
+      const msg = render("pull_request_review", action, reviewPayload(state, { action }));
+      const text = [msg.title, ...msg.lines].join("\n").toLowerCase();
+      expect(text).not.toContain("可合并");
+      expect(text).not.toContain("可以合并");
+      expect(text).not.toContain("ready to merge");
+      expect(text).not.toContain("merge it");
+      expect(text).toContain("github");
+    }
+  });
+
+  it("keeps a commented review as commented even when the body says it passed", () => {
+    const msg = render(
+      "pull_request_review",
+      "submitted",
+      reviewPayload("commented", { body: "通过 @someone @alice 可以合并" }),
+    );
+    expect(msg.lines).toContain("State: commented");
+    expect(msg.title).toContain("commented");
+    expect(msg.title).not.toContain("@");
+    expect(msg.lines.some((l) => l.includes("@"))).toBe(false);
+    expect(msg.mentions).toEqual([]);
+  });
+});
+
 describe("buildMessage threading fields", () => {
   it("carries threadKind and needsAction from describeEvent", () => {
     const payload = { pull_request: { number: 42, title: "Add retry backoff", merged: true } };

@@ -49,8 +49,10 @@ export function eventThreading(
       return { threadKind: `release:${act}`, needsAction: false };
     case "issue_comment":
       return { threadKind: `issue_comment:${act}`, needsAction: false };
-    case "pull_request_review":
-      return { threadKind: `pull_request_review:${act}`, needsAction: false };
+    case "pull_request_review": {
+      const dismissed = action === "dismissed";
+      return { threadKind: `pull_request_review:${act}`, needsAction: dismissed };
+    }
     default:
       return { threadKind: `${event}:${act}`, needsAction: false };
   }
@@ -95,9 +97,32 @@ export function describeEvent(event: string, action: string | undefined, payload
     add("Comment by", payload.comment.user?.login);
   } else if (event === "pull_request_review" && payload?.review) {
     const pr = payload.pull_request ?? {};
-    title = `Review ${payload.review.state ?? action ?? "submitted"} on PR #${pr.number ?? "?"}: ${pr.title ?? ""}`.trim();
-    url = payload.review.html_url;
-    add("Reviewer", payload.review.user?.login);
+    const review = payload.review;
+    const state = login(review.state);
+    const dismissed = action === "dismissed" || state === "dismissed";
+    const prLabel = `PR #${pr.number ?? "?"}`;
+    if (dismissed) {
+      title = `Review dismissed on ${prLabel} — re-verify before acting: ${pr.title ?? ""}`.trim();
+    } else {
+      title = `Review ${state ?? action ?? "submitted"} on ${prLabel}: ${pr.title ?? ""}`.trim();
+    }
+    url = review.html_url;
+    add("Reviewer", review.user?.login);
+    if (state) add("State", state);
+    const reviewedSha = login(review.commit_id);
+    const headSha = login(pr.head?.sha);
+    if (reviewedSha) add("Commit", reviewedSha.slice(0, 8));
+    if (reviewedSha && headSha && reviewedSha !== headSha) {
+      add(
+        "Version mismatch",
+        `reviewed ${reviewedSha.slice(0, 8)}, PR head is ${headSha.slice(0, 8)} — re-check before acting`,
+      );
+    }
+    if (dismissed) {
+      add("Action", "approval revoked — re-verify the current head, independence and CI on GitHub");
+    } else {
+      add("Next", "verify the current head, independence and CI on GitHub before acting");
+    }
   } else if (event === "workflow_run" && payload?.workflow_run) {
     const run = payload.workflow_run;
     const outcome = run.conclusion ?? run.status ?? "updated";
