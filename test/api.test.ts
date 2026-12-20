@@ -241,3 +241,112 @@ describe("TEST_ROUTES sanity", () => {
     expect(TEST_ROUTES.routes.length).toBe(2);
   });
 });
+
+describe("config writes are atomic (single D1 batch)", () => {
+  it("sends the revision insert and config upsert in one batch and persists both", async () => {
+    const env = adminEnv();
+    const calls: number[] = [];
+    const originalBatch = env.DB.batch.bind(env.DB);
+    (env.DB as any).batch = async (statements: unknown[]) => {
+      calls.push(statements.length);
+      return originalBatch(statements as any);
+    };
+    const next = {
+      routes: [
+        {
+          match: { repo: ["*"], event: ["push"] },
+          channels: [{ type: "telegram", target: "-1001" }],
+        },
+      ],
+    };
+    const res = await callApi(env, "PUT", "/api/config", {
+      body: JSON.stringify({ config: next, note: "one batch" }),
+    });
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([2]);
+    expect(await countRevisions(env.DB)).toBe(1);
+    const configRow = await env.DB.prepare("SELECT * FROM config WHERE id = 1").first<any>();
+    expect(configRow).not.toBeNull();
+  });
+
+  it("rolls back the revision insert when the config upsert fails", async () => {
+    const env = adminEnv();
+    await env.DB.prepare(
+      "CREATE TRIGGER fail_config_write BEFORE INSERT ON config BEGIN SELECT RAISE(ABORT, 'injected config failure'); END",
+    ).run();
+    const next = {
+      routes: [
+        {
+          match: { repo: ["*"], event: ["push"] },
+          channels: [{ type: "telegram", target: "-1001" }],
+        },
+      ],
+    };
+    await expect(
+      callApi(env, "PUT", "/api/config", { body: JSON.stringify({ config: next, note: "should roll back" }) }),
+    ).rejects.toThrow(/injected config failure/);
+
+    expect(await countRevisions(env.DB)).toBe(0);
+    const configRows = await env.DB.prepare("SELECT * FROM config").all<any>();
+    expect(configRows.results).toHaveLength(0);
+  });
+
+  it("does not write the config row when the revision insert fails", async () => {
+    const env = adminEnv();
+    await env.DB.prepare(
+      "CREATE TRIGGER fail_revision_write BEFORE INSERT ON config_revisions BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END",
+    ).run();
+    const next = {
+      routes: [
+        {
+          match: { repo: ["*"], event: ["push"] },
+          channels: [{ type: "telegram", target: "-1001" }],
+        },
+      ],
+    };
+    await expect(
+      callApi(env, "PUT", "/api/config", { body: JSON.stringify({ config: next, note: "should roll back" }) }),
+    ).rejects.toThrow(/injected revision failure/);
+
+    expect(await countRevisions(env.DB)).toBe(0);
+    const configRows = await env.DB.prepare("SELECT * FROM config").all<any>();
+    expect(configRows.results).toHaveLength(0);
+  });
+});
+
+describe("GET /api/config with an invalid stored D1 row", () => {
+  it("returns 500 JSON invalid_stored_config when the stored JSON cannot be parsed", async () => {
+    const env = adminEnv();
+    await env.DB.prepare("INSERT INTO config (id, json, updated_at) VALUES (1, ?, ?)")
+      .bind("{not valid json", "2026-01-01T00:00:00.000Z")
+      .run();
+    const res = await callApi(env, "GET", "/api/config");
+    expect(res.status).toBe(500);
+    expect(res.body.error).toBe("invalid_stored_config");
+    expect(res.body.message).toContain("not valid JSON");
+  });
+
+  it("returns 500 JSON invalid_stored_config with the field path when the stored config fails validation", async () => {
+    const env = adminEnv();
+    const bad = {
+      routes: [
+        {
+          match: { repo: ["*"], event: ["issues"], filters: { nope: "x" } },
+          channels: [{ type: "feishu", target: "oc_demo" }],
+        },
+      ],
+    };
+    await env.DB.prepare("INSERT INTO config (id, json, updated_at) VALUES (1, ?, ?)")
+      .bind(JSON.stringify(bad), "2026-01-01T00:00:00.000Z")
+      .run();
+    const res = await callApi(env, "GET", "/api/config");
+    expect(res.status).toBe(500);
+    expect(res.body.error).toBe("invalid_stored_config");
+    expect(res.body.message).toContain("routes[0].match.filters.nope");
+  });
+
+  it("keeps the old ROUTES_JSON fallback behaviour when D1 has no row", async () => {
+    const env = adminEnv({ ROUTES_JSON: "{" });
+    await expect(callApi(env, "GET", "/api/config")).rejects.toThrow(/invalid ROUTES_JSON/);
+  });
+});
