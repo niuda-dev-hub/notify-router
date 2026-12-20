@@ -54,6 +54,33 @@ export function eventDraft(payload: any): boolean | undefined {
   return typeof d === "boolean" ? d : undefined;
 }
 
+/** Review conclusion for pull_request_review events: payload.review.state. */
+export function eventReviewState(payload: any): string | undefined {
+  const s = payload?.review?.state;
+  return typeof s === "string" && s.trim() ? s.trim() : undefined;
+}
+
+/**
+ * Label changed by a labeled / unlabeled action on issues or pull_request:
+ * payload.label.name only — never scans payload.issue.labels / pull_request.labels.
+ */
+export function eventChangedLabel(payload: any): string | undefined {
+  const name = payload?.label?.name;
+  return typeof name === "string" && name.trim() ? name.trim() : undefined;
+}
+
+/** Lowercased comparison for case-insensitive filter lists (reviewState, changedLabel). */
+function matchesAnyFold(patterns: string[], value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const v = value.trim().toLowerCase();
+  return patterns.some((p) => p.trim().toLowerCase() === v);
+}
+
+/** Non-empty filter list check: an empty/absent list is treated as "no filter", never as a bug. */
+function hasValues(list: string[] | undefined): list is string[] {
+  return Array.isArray(list) && list.length > 0;
+}
+
 export function matchesRoute(route: RouteRule, ctx: MatchContext): boolean {
   const { match } = route;
 
@@ -68,14 +95,30 @@ export function matchesRoute(route: RouteRule, ctx: MatchContext): boolean {
 
   const filters = match.filters;
   if (filters) {
-    if (filters.conclusion && filters.conclusion.length > 0) {
+    if (filters.conclusion !== undefined) {
+      if (!hasValues(filters.conclusion)) return false;
       if (!matchesAny(filters.conclusion, eventConclusion(ctx.payload))) return false;
     }
-    if (filters.branch && filters.branch.length > 0) {
+    if (filters.branch !== undefined) {
+      if (!hasValues(filters.branch)) return false;
       if (!matchesAny(filters.branch, eventBranch(ctx.payload))) return false;
     }
     if (filters.draft !== undefined) {
       if (eventDraft(ctx.payload) !== filters.draft) return false;
+    }
+    if (filters.reviewState !== undefined) {
+      if (ctx.event !== "pull_request_review") return false;
+      if (!hasValues(filters.reviewState)) return false;
+      if (!matchesAnyFold(filters.reviewState, eventReviewState(ctx.payload))) return false;
+    }
+    if (filters.changedLabel !== undefined) {
+      if (ctx.event !== "issues" && ctx.event !== "pull_request") return false;
+      if (!hasValues(filters.changedLabel)) return false;
+      const action = ctx.action ?? (typeof ctx.payload?.action === "string" ? ctx.payload.action : undefined);
+      if (action !== "labeled" && action !== "unlabeled") return false;
+      // Removing a label only matches when the rule explicitly opts into `unlabeled`.
+      if (action === "unlabeled" && !(match.action ?? []).includes("unlabeled")) return false;
+      if (!matchesAnyFold(filters.changedLabel, eventChangedLabel(ctx.payload))) return false;
     }
   }
 

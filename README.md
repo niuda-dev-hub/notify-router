@@ -206,10 +206,65 @@ Top level:
 | `filters.conclusion` | string \| string[] | Optional. Matches `workflow_run.conclusion` / `check_run.conclusion`. Missing conclusion never matches. |
 | `filters.branch` | string \| string[] | Optional. Matches the branch the event concerns: `pull_request.base.ref` for PR events, the pushed branch for `push`, `workflow_run.head_branch` for `workflow_run`. Supports `*` and `prefix/*`. |
 | `filters.draft` | boolean | Optional. Strict match against `pull_request.draft`. |
+| `filters.reviewState` | string \| string[] | Optional. Only for rules whose `event` includes `pull_request_review`. Matches `review.state` (`approved`, `changes_requested`, `commented`, `dismissed`, …; no enum whitelist). Case-insensitive, whitespace trimmed. Missing / non-string state never matches. |
+| `filters.changedLabel` | string \| string[] | Optional. Only for rules whose `event` includes `issues` or `pull_request`; matches the label changed by a `labeled` / `unlabeled` action (`payload.label.name`), **never** the existing `issue.labels` / `pull_request.labels` lists. Case-insensitive. Other actions (`opened`, `closed`, …) never match, even when the payload carries labels. |
+
+All list filters accept a non-empty string or a non-empty string array (OR inside
+the array, AND across filters). Empty arrays, blank strings and non-string
+entries are rejected at parse time — an invalid filter can never silently widen
+a rule into an unconditional match.
+
+Filters are validated strictly before deploy:
+
+- Any key in `filters` other than `conclusion`, `branch`, `draft`, `reviewState`
+  and `changedLabel` is rejected: `routes[i].match.filters.<key> is not a recognized filter`.
+- `reviewState` on a rule whose `event` has no `pull_request_review`, or
+  `changedLabel` on a rule whose `event` has neither `issues` nor `pull_request`
+  (or whose `action` lists only non-`labeled`/`unlabeled` actions), is rejected
+  with the path to the offending field.
+
+Example of the two newer filters:
+
+```json
+{
+  "name": "PR review approved → Feishu",
+  "match": {
+    "repo": ["niuda-dev-hub/*"],
+    "event": ["pull_request_review"],
+    "action": ["submitted"],
+    "filters": { "reviewState": ["approved"], "branch": "main" }
+  },
+  "mention": ["reviewer", "author"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+},
+{
+  "name": "Issue label changed to ready/blocked → Feishu",
+  "match": {
+    "repo": ["niuda-dev-hub/*"],
+    "event": ["issues"],
+    "action": ["labeled", "unlabeled"],
+    "filters": { "changedLabel": ["ready", "blocked"] }
+  },
+  "mention": ["assignee"],
+  "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000001" }]
+}
+```
 
 Validation is strict: a malformed `ROUTES_JSON` throws a descriptive error that
 is logged by the Worker; the delivery is still stored in `deliveries` for
 inspection rather than silently dropped.
+
+### Review notifications
+
+`pull_request_review` messages include `Repository`, `Reviewer`, `State`
+(`approved` / `changes_requested` / `commented` / `dismissed`), the reviewed
+`Commit` (first 8 chars of `review.commit_id` when present), and a
+`Version mismatch` line when the reviewed commit differs from
+`pull_request.head.sha` — the reader is told to re-check the current head,
+independence and CI on GitHub. Notifications never say a PR is ready to merge.
+A `dismissed` review (approval revoked) is worded as needing re-verification and
+always opens a brand-new Feishu topic (`needsAction: true`). Review/comment
+bodies are never parsed for `@` mentions or conclusions.
 
 ### Mentions
 
@@ -270,9 +325,10 @@ related events share one topic while different kinds stay separate:
   the root's topic, so the group shows one topic per event kind; in a
   **normal group** the same call appears as a threaded reply under the root.
 - **Action-needed events always open a brand-new topic** and never read, write
-  or delete anchors: `pull_request` `ready_for_review`, and completed
-  `workflow_run` with conclusion `failure` or `timed_out`. Each such event is
-  sent as a new normal root message (`POST /im/v1/messages`).
+  or delete anchors: `pull_request` `ready_for_review`, `pull_request_review`
+  `dismissed` (approval revoked), and completed `workflow_run` with conclusion
+  `failure` or `timed_out`. Each such event is sent as a new normal root message
+  (`POST /im/v1/messages`).
 - If the reply fails because the root is gone (recalled/deleted), the anchor
   is deleted, one new root message is sent, and the new `message_id` becomes
   the anchor (single fallback; if that send also fails the error propagates so

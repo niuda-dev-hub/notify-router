@@ -9,8 +9,10 @@ describe("routes.example.json", () => {
   it("parses with the production config parser", () => {
     const raw = readFileSync(EXAMPLE_PATH, "utf8");
     const config = parseConfig(raw);
-    expect(config.routes.length).toBe(3);
+    expect(config.routes.length).toBe(5);
     expect(config.routes.every((r) => r.channels.length > 0)).toBe(true);
+    expect(config.routes.some((r) => r.match.filters?.reviewState?.includes("approved"))).toBe(true);
+    expect(config.routes.some((r) => r.match.filters?.changedLabel?.includes("ready"))).toBe(true);
     expect(config.mentions?.logins).toBeDefined();
     expect(config.mentions?.default).toBeDefined();
   });

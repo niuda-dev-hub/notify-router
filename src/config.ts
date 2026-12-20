@@ -12,7 +12,19 @@ export interface FilterRule {
   branch?: string[];
   /** Match pull_request.draft (strict boolean equality). */
   draft?: boolean;
+  /** Match pull_request_review payload.review.state, e.g. ["approved"]. Case-insensitive. */
+  reviewState?: string[];
+  /** Match the label changed by issues/pull_request labeled|unlabeled. Case-insensitive. */
+  changedLabel?: string[];
 }
+
+/** Every filter key the parser accepts. Anything else is a configuration error. */
+export const FILTER_KEYS = ["conclusion", "branch", "draft", "reviewState", "changedLabel"] as const;
+
+/** Events that can carry reviewState / changedLabel. */
+const REVIEW_EVENTS = ["pull_request_review"];
+const LABEL_EVENTS = ["issues", "pull_request"];
+const LABEL_ACTIONS = ["labeled", "unlabeled"];
 
 export interface MatchRule {
   /** "owner/name", "owner/*" or "*". */
@@ -54,6 +66,37 @@ function fail(msg: string): never {
   throw new Error(`invalid ROUTES_JSON: ${msg}`);
 }
 
+/**
+ * Parse a list-valued filter (conclusion / branch / reviewState / changedLabel):
+ * must be a non-empty string or a non-empty array of non-empty strings.
+ * Returns trimmed values; matching normalizes case.
+ */
+function toFilterList(value: unknown, where: string, key: string): string[] {
+  const path = `${where}.match.filters.${key}`;
+  let list: unknown[];
+  if (typeof value === "string") {
+    list = [value];
+  } else if (Array.isArray(value)) {
+    if (value.length === 0) fail(`${path} must not be an empty array`);
+    list = value;
+  } else {
+    fail(`${path} must be a non-empty string or string[]`);
+  }
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const v = list[i];
+    if (typeof v !== "string") {
+      fail(`${path}${typeof value === "string" ? "" : `[${i}]`} must be a non-empty string`);
+    }
+    const trimmed = v.trim();
+    if (trimmed.length === 0) {
+      fail(`${path}${typeof value === "string" ? "" : `[${i}]`} must not be empty or blank`);
+    }
+    out.push(trimmed);
+  }
+  return out;
+}
+
 /** Parse & validate the ROUTES_JSON secret. Throws a descriptive Error on bad input. */
 export function parseConfig(raw: string | undefined | null): RouterConfig {
   if (!raw || !raw.trim()) fail("ROUTES_JSON is empty");
@@ -89,20 +132,44 @@ export function parseConfig(raw: string | undefined | null): RouterConfig {
         fail(`${where}.match.filters must be an object`);
       }
       const f = filtersRaw as Record<string, unknown>;
+      for (const key of Object.keys(f)) {
+        if (!(FILTER_KEYS as readonly string[]).includes(key)) {
+          fail(
+            `${where}.match.filters.${key} is not a recognized filter (allowed: ${FILTER_KEYS.join(", ")})`,
+          );
+        }
+      }
       filters = {};
-      if (f.conclusion !== undefined) {
-        const conclusion = toArray(f.conclusion);
-        if (!conclusion) fail(`${where}.match.filters.conclusion must be a string or string[]`);
-        filters.conclusion = conclusion;
-      }
-      if (f.branch !== undefined) {
-        const branch = toArray(f.branch);
-        if (!branch) fail(`${where}.match.filters.branch must be a string or string[]`);
-        filters.branch = branch;
-      }
+      if (f.conclusion !== undefined) filters.conclusion = toFilterList(f.conclusion, where, "conclusion");
+      if (f.branch !== undefined) filters.branch = toFilterList(f.branch, where, "branch");
       if (f.draft !== undefined) {
         if (typeof f.draft !== "boolean") fail(`${where}.match.filters.draft must be a boolean`);
         filters.draft = f.draft;
+      }
+      if (f.reviewState !== undefined) {
+        filters.reviewState = toFilterList(f.reviewState, where, "reviewState");
+      }
+      if (f.changedLabel !== undefined) {
+        filters.changedLabel = toFilterList(f.changedLabel, where, "changedLabel");
+      }
+
+      // Reject filters that can never match the configured events/actions.
+      if (filters.reviewState && !event.some((e) => REVIEW_EVENTS.includes(e))) {
+        fail(
+          `${where}.match.filters.reviewState requires match.event to include ${REVIEW_EVENTS.join(" or ")}`,
+        );
+      }
+      if (filters.changedLabel) {
+        if (!event.some((e) => LABEL_EVENTS.includes(e))) {
+          fail(
+            `${where}.match.filters.changedLabel requires match.event to include ${LABEL_EVENTS.join(" or ")}`,
+          );
+        }
+        if (action && action.length > 0 && !action.some((a) => LABEL_ACTIONS.includes(a))) {
+          fail(
+            `${where}.match.filters.changedLabel requires match.action to include ${LABEL_ACTIONS.join(" or ")}`,
+          );
+        }
       }
     }
 
