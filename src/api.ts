@@ -8,6 +8,7 @@ import { timingSafeEqual } from "./signature";
 import {
   GET_CONFIG_REVISION_SQL,
   INSERT_CONFIG_REVISION_SQL,
+  InvalidStoredConfigError,
   LIST_CONFIG_REVISIONS_SQL,
   UPSERT_CONFIG_SQL,
   loadConfig,
@@ -48,12 +49,19 @@ function parseLimit(raw: string | null): number | null {
 }
 
 async function getConfig(env: Env): Promise<Response> {
-  const loaded = await loadConfig(env, env.DB);
-  return json({
-    config: loaded.config,
-    source: loaded.source,
-    updated_at: loaded.updatedAt,
-  });
+  try {
+    const loaded = await loadConfig(env, env.DB);
+    return json({
+      config: loaded.config,
+      source: loaded.source,
+      updated_at: loaded.updatedAt,
+    });
+  } catch (err) {
+    if (err instanceof InvalidStoredConfigError) {
+      return json({ error: "invalid_stored_config", message: err.message }, 500);
+    }
+    throw err;
+  }
 }
 
 async function putConfig(request: Request, env: Env): Promise<Response> {
@@ -85,8 +93,10 @@ async function putConfig(request: Request, env: Env): Promise<Response> {
 
   const updatedAt = new Date().toISOString();
   const serialized = JSON.stringify(config);
-  await env.DB.prepare(INSERT_CONFIG_REVISION_SQL).bind(serialized, note, updatedAt).run();
-  await env.DB.prepare(UPSERT_CONFIG_SQL).bind(serialized, updatedAt).run();
+  await env.DB.batch([
+    env.DB.prepare(INSERT_CONFIG_REVISION_SQL).bind(serialized, note, updatedAt),
+    env.DB.prepare(UPSERT_CONFIG_SQL).bind(serialized, updatedAt),
+  ]);
 
   return json({ ok: true, updated_at: updatedAt, routes: config.routes.length }, 200);
 }

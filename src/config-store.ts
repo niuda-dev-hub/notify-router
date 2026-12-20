@@ -37,6 +37,14 @@ export interface ConfigRevisionRow {
   created_at: string;
 }
 
+/** Thrown when the stored D1 `config` row cannot be parsed or validated. */
+export class InvalidStoredConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidStoredConfigError";
+  }
+}
+
 /** Load the effective config: D1 row when present, else env.ROUTES_JSON, else throw. */
 export async function loadConfig(env: Env, db: D1Database): Promise<LoadedConfig> {
   const row = await db.prepare(SELECT_CONFIG_SQL).first<ConfigRow>();
@@ -45,9 +53,19 @@ export async function loadConfig(env: Env, db: D1Database): Promise<LoadedConfig
     try {
       parsed = JSON.parse(row.json);
     } catch (err) {
-      throw new Error(`invalid config: stored config is not valid JSON (${(err as Error).message})`);
+      throw new InvalidStoredConfigError(
+        `stored config is not valid JSON (${err instanceof Error ? err.message : String(err)})`,
+      );
     }
-    return { config: parseConfigObject(parsed), source: "d1", updatedAt: row.updated_at };
+    try {
+      return { config: parseConfigObject(parsed), source: "d1", updatedAt: row.updated_at };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const prefix = "invalid config: ";
+      throw new InvalidStoredConfigError(
+        `stored config failed validation: ${msg.startsWith(prefix) ? msg.slice(prefix.length) : msg}`,
+      );
+    }
   }
   return { config: parseConfig(env.ROUTES_JSON), source: "secret", updatedAt: null };
 }

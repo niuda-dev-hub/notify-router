@@ -63,6 +63,21 @@ class FakeDatabase {
   prepare(sql: string): FakeStatement {
     return new FakeStatement(this.db, sql);
   }
+  /** D1 batches run sequentially inside one transaction: all succeed or all roll back. */
+  async batch(statements: FakeStatement[]) {
+    this.db.exec("BEGIN");
+    try {
+      const results = [];
+      for (const statement of statements) {
+        results.push(await statement.run());
+      }
+      this.db.exec("COMMIT");
+      return results;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
 }
 
 export function createTestDb(): D1Database {
