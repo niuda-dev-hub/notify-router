@@ -22,9 +22,12 @@ English | [简体中文](README.md)
 
 `notify-router` is a small, self-hosted webhook notification router. It receives
 GitHub webhooks on `POST /gh`, verifies the HMAC signature over the **raw body
-bytes**, filters payloads against rules stored in a secret (`ROUTES_JSON`), and
+bytes**, filters payloads against rules stored in D1 (the `config` table, falling
+back to the `ROUTES_JSON` secret when D1 has no row), and
 fans the notification out to one or more channel adapters: **Feishu**
-(self-built app), **Telegram**, and a **generic webhook**.
+(self-built app), **Telegram**, and a **generic webhook**. Rules can be edited
+in the admin page at `/` or through the admin API (`/api/config`); every save
+keeps a revision.
 
 ## Why
 
@@ -44,12 +47,19 @@ and audit, `outbox` for retries) instead of relying on GitHub. Deliberately
 - **D1 outbox retries**: failed sends stay in `outbox`; a cron (every 5 minutes)
   retries them with exponential backoff and marks them `dead` after
   `OUTBOX_MAX_ATTEMPTS` (default 5).
-- **Rules as configuration**: routes and mention mappings live in the
-  `ROUTES_JSON` secret; `routes.example.json` is a template with fake ids and is
+- **Config in D1 with revision history**: routes and mention mappings live in
+  the D1 `config` table (single row, `id = 1`); every save appends a row to
+  `config_revisions`. The `ROUTES_JSON` secret is only a fallback used when D1
+  has no config yet; `routes.example.json` is a template with fake ids and is
   never loaded at runtime.
+- **Admin API + admin page**: `/api/config` (GET/PUT), `/api/revisions` and
+  `/api/revisions/{id}` guarded by `Authorization: Bearer <ADMIN_TOKEN>`; `/`
+  is a Chinese-language admin page served from Workers static assets — view the
+  rule summary, edit the whole JSON, browse revisions.
 - **Strict validation**: unknown filter keys, empty arrays, blank strings and
-  filters that can never match are rejected at parse time with the field path —
-  an invalid filter can never silently widen a rule into an unconditional match.
+  filters that can never match are rejected with the field path (D1, secret and
+  API share one validator) — an invalid filter can never silently widen a rule
+  into an unconditional match.
 - **Feishu topic anchoring**: later messages for the same chat × repository ×
   event kind reply under the first message's topic; action-needed events
   (`ready_for_review`, dismissed review, CI failure/timed_out) always open a
@@ -114,12 +124,13 @@ npm install
 # 1. Create the D1 database and paste the printed database_id into wrangler.toml
 npx wrangler d1 create notify-router
 
-# 2. Apply the schema (deliveries + outbox + thread_anchors)
+# 2. Apply the schema (deliveries + outbox + thread_anchors + config / config_revisions)
 npx wrangler d1 migrations apply notify-router --remote
 
 # 3. Secrets
 npx wrangler secret put GITHUB_WEBHOOK_SECRET   # same value as in the GitHub webhook
-npx wrangler secret put ROUTES_JSON             # your rules, see routes.example.json
+npx wrangler secret put ROUTES_JSON             # your rules, see routes.example.json (ignored once D1 has a config)
+npx wrangler secret put ADMIN_TOKEN             # admin API / admin page token
 npx wrangler secret put FEISHU_APP_ID
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
@@ -155,13 +166,15 @@ the HTTP API and D1 tables see **[docs/usage.en.md](docs/usage.en.md)**.
 | [docs/deploy.md](docs/deploy.md) | Deployment guide (Chinese) |
 | [docs/deploy.en.md](docs/deploy.en.md) | From-scratch deployment: D1, secrets, GitHub webhooks, verification, upgrades/rollbacks, troubleshooting |
 | [docs/usage.md](docs/usage.md) | Usage guide (Chinese) |
-| [docs/usage.en.md](docs/usage.en.md) | Lifecycle, `ROUTES_JSON` schema, recipes, mentions, topic anchoring, HTTP API, D1 tables |
+| [docs/usage.en.md](docs/usage.en.md) | Lifecycle, config schema, recipes, mentions, topic anchoring, HTTP API (incl. admin API), D1 tables |
 | [routes.example.json](routes.example.json) | Rule template with fake ids (never loaded at runtime) |
 | [LICENSE](LICENSE) | MIT |
 
 ## Non-goals (v1)
 
-- No management UI, no rule editor, no admin API.
+- No per-field form-based rule editor (the admin page offers whole-JSON editing
+  plus a rule summary).
+- No MCP server.
 - No KV, no Cloudflare Queues, no Durable Objects.
 - No sources other than GitHub webhooks.
 - No deployment or CI triggering (free Actions minutes are not spent on this

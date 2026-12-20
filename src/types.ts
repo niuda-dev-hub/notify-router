@@ -42,8 +42,12 @@ export interface Env {
   DB: D1Database;
   /** GitHub webhook HMAC secret (wrangler secret). */
   GITHUB_WEBHOOK_SECRET: string;
-  /** JSON rule set (wrangler secret). See routes.example.json. */
+  /** JSON rule set (wrangler secret). Fallback only: used when D1 `config` has no row. See routes.example.json. */
   ROUTES_JSON: string;
+  /** Bearer token for the admin API (`/api/*`). When unset, every /api/* request returns 503. */
+  ADMIN_TOKEN?: string;
+  /** Static assets binding (wrangler.toml `[assets]`). Optional so unit tests can omit it. */
+  ASSETS?: Fetcher;
   /** Feishu self-built app credentials. */
   FEISHU_APP_ID?: string;
   FEISHU_APP_SECRET?: string;

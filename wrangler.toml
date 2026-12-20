@@ -12,6 +12,10 @@ database_name = "notify-router"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
+[assets]
+directory = "./web"
+binding = "ASSETS"
+
 [triggers]
 # Retry pending/failed outbox rows with backoff.
 crons = ["*/5 * * * *"]
@@ -21,7 +25,9 @@ enabled = true
 
 # Secrets (set with `wrangler secret put <NAME>`), never committed:
 #   GITHUB_WEBHOOK_SECRET  GitHub webhook HMAC secret
-#   ROUTES_JSON            routing rules + mention mapping (see routes.example.json)
+#   ROUTES_JSON            routing rules + mention mapping (see routes.example.json).
+#                          Fallback only: ignored once D1 `config` has a row.
+#   ADMIN_TOKEN            admin API token for /api/* (Authorization: Bearer <token>)
 #   FEISHU_APP_ID          Feishu self-built app id
 #   FEISHU_APP_SECRET      Feishu self-built app secret
 #   TELEGRAM_BOT_TOKEN     Telegram bot token

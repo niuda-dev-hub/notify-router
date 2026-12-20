@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>notify-router 管理页</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --border: #d8dde3;
+    --text: #1f2328;
+    --muted: #6b7280;
+    --accent: #2563eb;
+    --danger: #b42318;
+    --ok: #067647;
+    --code-bg: #f0f2f5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type="password"], input[type="text"] {
+    flex: 1 1 260px;
+    min-width: 220px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 14px;
+  }
+  button {
+    padding: 8px 14px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #fff;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  button.secondary { background: #fff; color: var(--accent); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  textarea {
+    width: 100%;
+    min-height: 360px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.45;
+    resize: vertical;
+    background: var(--code-bg);
+  }
+  .meta { font-size: 13px; color: var(--muted); }
+  .msg { font-size: 13px; margin-top: 8px; white-space: pre-wrap; word-break: break-word; }
+  .msg.ok { color: var(--ok); }
+  .msg.err { color: var(--danger); }
+  .rule {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    background: #fff;
+  }
+  .rule-head { font-weight: 600; margin-bottom: 6px; }
+  .rule-body { font-size: 13px; }
+  .kv { display: flex; gap: 6px; margin: 2px 0; }
+  .kv .k { color: var(--muted); flex: 0 0 72px; }
+  .kv .v { flex: 1; word-break: break-word; }
+  code {
+    background: var(--code-bg);
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  tr.rev-row { cursor: pointer; }
+  tr.rev-row:hover { background: #f0f6ff; }
+  .empty { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>notify-router 管理页</h1>
+  <p class="sub">规则存在 D1（config 表），修改会写入版本历史。所有操作都需要管理 token（ADMIN_TOKEN）。</p>
+
+  <div class="card">
+    <h2>1. 管理 token</h2>
+    <div class="row">
+      <input id="token" type="password" placeholder="输入 ADMIN_TOKEN（只保存在本标签页 sessionStorage）" autocomplete="off">
+      <button id="btn-load">加载配置</button>
+    </div>
+    <div id="meta" class="meta" style="margin-top:8px;"></div>
+    <div id="auth-msg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>2. 当前规则摘要</h2>
+    <div id="rules"><span class="empty">尚未加载。</span></div>
+  </div>
+
+  <div class="card">
+    <h2>3. 配置 JSON（整份编辑）</h2>
+    <textarea id="editor" spellcheck="false" placeholder='{"mentions": {...}, "routes": [...]}'></textarea>
+    <div class="row" style="margin-top:10px;">
+      <input id="note" type="text" placeholder="保存说明（可选，写入版本历史）">
+      <button id="btn-save">保存</button>
+      <button id="btn-reload" class="secondary">重新加载当前配置</button>
+    </div>
+    <div id="save-msg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>4. 历史版本</h2>
+    <div class="row" style="margin-bottom:10px;">
+      <button id="btn-revisions" class="secondary">刷新历史版本</button>
+    </div>
+    <div id="revisions"><span class="empty">尚未加载。</span></div>
+    <div id="rev-msg" class="msg"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEY = "nr_ui_token";
+  var state = { token: "", config: null, source: null, updatedAt: null };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var tokenInput = $("token");
+  var editor = $("editor");
+  var metaEl = $("meta");
+  var rulesEl = $("rules");
+  var revisionsEl = $("revisions");
+  var authMsg = $("auth-msg");
+  var saveMsg = $("save-msg");
+  var revMsg = $("rev-msg");
+
+  function setMsg(el, text, kind) {
+    el.className = "msg" + (kind ? " " + kind : "");
+    el.textContent = text || "";
+  }
+
+  function loadToken() {
+    try {
+      var t = window.sessionStorage.getItem(TOKEN_KEY);
+      if (t) { state.token = t; tokenInput.value = t; }
+    } catch (e) { /* sessionStorage unavailable */ }
+  }
+
+  function saveToken(t) {
+    state.token = t;
+    try { window.sessionStorage.setItem(TOKEN_KEY, t); } catch (e) { /* ignore */ }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function api(method, path, body) {
+    var headers = { "Authorization": "Bearer " + state.token };
+    var init = { method: method, headers: headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json; charset=utf-8";
+      init.body = JSON.stringify(body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = { error: "bad_response", raw: text }; }
+        return { status: res.status, data: data };
+      });
+    });
+  }
+
+  function describeError(result) {
+    if (!result || !result.data) return "请求失败（HTTP " + (result ? result.status : "?") + "）";
+    if (result.data.error === "admin_token_not_configured") return "服务端未配置 ADMIN_TOKEN（503）";
+    if (result.data.error === "unauthorized") return "token 不对或未提供（401）";
+    if (result.data.message) return result.data.message;
+    return result.data.error ? String(result.data.error) : "HTTP " + result.status;
+  }
+
+  function listText(v) {
+    if (v === undefined || v === null) return "";
+    if (Array.isArray(v)) return v.join(", ");
+    return String(v);
+  }
+
+  function filtersText(filters) {
+    if (!filters) return "";
+    var parts = [];
+    var keys = ["conclusion", "branch", "draft", "reviewState", "changedLabel"];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (filters[k] !== undefined) {
+        var val = filters[k];
+        parts.push(k + "=" + (typeof val === "boolean" ? String(val) : listText(val)));
+      }
+    }
+    return parts.join("; ");
+  }
+
+  function renderRules(config) {
+    if (!config || !Array.isArray(config.routes)) {
+      rulesEl.innerHTML = '<span class="empty">配置里没有 routes 数组。</span>';
+      return;
+    }
+    if (config.routes.length === 0) {
+      rulesEl.innerHTML = '<span class="empty">当前没有任何规则。</span>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < config.routes.length; i++) {
+      var r = config.routes[i] || {};
+      var m = r.match || {};
+      var title = r.name ? escapeHtml(r.name) : ("规则 #" + (i + 1));
+      var channels = Array.isArray(r.channels) ? r.channels.map(function (c) {
+        return escapeHtml((c && c.type) + ":" + (c && c.target));
+      }).join(", ") : "";
+      var f = filtersText(m.filters);
+      html += '<div class="rule">';
+      html += '<div class="rule-head">' + title + '</div>';
+      html += '<div class="rule-body">';
+      html += '<div class="kv"><span class="k">repo</span><span class="v"><code>' + escapeHtml(listText(m.repo)) + '</code></span></div>';
+      html += '<div class="kv"><span class="k">event</span><span class="v"><code>' + escapeHtml(listText(m.event)) + '</code></span></div>';
+      if (m.action !== undefined) {
+        html += '<div class="kv"><span class="k">action</span><span class="v"><code>' + escapeHtml(listText(m.action)) + '</code></span></div>';
+      }
+      if (f) {
+        html += '<div class="kv"><span class="k">filters</span><span class="v"><code>' + escapeHtml(f) + '</code></span></div>';
+      }
+      html += '<div class="kv"><span class="k">channels</span><span class="v"><code>' + channels + '</code></span></div>';
+      if (r.mention !== undefined) {
+        html += '<div class="kv"><span class="k">mention</span><span class="v"><code>' + escapeHtml(listText(r.mention)) + '</code></span></div>';
+      }
+      html += '</div></div>';
+    }
+    rulesEl.innerHTML = html;
+  }
+
+  function renderMeta(source, updatedAt) {
+    var src = source === "d1" ? "D1（config 表）" : "secret 回落（ROUTES_JSON）";
+    var when = updatedAt ? updatedAt : "—";
+    metaEl.textContent = "配置来源：" + src + "　|　更新时间：" + when;
+  }
+
+  function loadConfig() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(authMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    setMsg(authMsg, "加载中…", "");
+    api("GET", "/api/config").then(function (res) {
+      if (res.status !== 200) {
+        setMsg(authMsg, "加载失败：" + describeError(res), "err");
+        return;
+      }
+      state.config = res.data.config;
+      state.source = res.data.source;
+      state.updatedAt = res.data.updated_at;
+      setMsg(authMsg, "加载成功。", "ok");
+      renderMeta(res.data.source, res.data.updated_at);
+      renderRules(res.data.config);
+      editor.value = JSON.stringify(res.data.config, null, 2);
+    }).catch(function (err) {
+      setMsg(authMsg, "加载失败：" + String(err), "err");
+    });
+  }
+
+  function saveConfig() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(saveMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    var parsed;
+    try {
+      parsed = JSON.parse(editor.value);
+    } catch (err) {
+      setMsg(saveMsg, "JSON 解析失败：" + err.message, "err");
+      return;
+    }
+    var body = { config: parsed };
+    var note = $("note").value.trim();
+    if (note) body.note = note;
+    setMsg(saveMsg, "保存中…", "");
+    api("PUT", "/api/config", body).then(function (res) {
+      if (res.status !== 200) {
+        setMsg(saveMsg, "保存失败：" + describeError(res), "err");
+        return;
+      }
+      setMsg(saveMsg, "保存成功，共 " + res.data.routes + " 条规则，更新时间 " + res.data.updated_at, "ok");
+      loadConfig();
+      loadRevisions();
+    }).catch(function (err) {
+      setMsg(saveMsg, "保存失败：" + String(err), "err");
+    });
+  }
+
+  function renderRevisions(list) {
+    if (!Array.isArray(list) || list.length === 0) {
+      revisionsEl.innerHTML = '<span class="empty">还没有历史版本。</span>';
+      return;
+    }
+    var html = '<table><thead><tr><th>#</th><th>时间</th><th>规则数</th><th>说明</th></tr></thead><tbody>';
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      html += '<tr class="rev-row" data-id="' + escapeHtml(r.id) + '">';
+      html += '<td>' + escapeHtml(r.id) + '</td>';
+      html += '<td>' + escapeHtml(r.created_at) + '</td>';
+      html += '<td>' + escapeHtml(r.routes) + '</td>';
+      html += '<td>' + (r.note ? escapeHtml(r.note) : '<span class="empty">—</span>') + '</td>';
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
+    revisionsEl.innerHTML = html;
+    var rows = revisionsEl.querySelectorAll("tr.rev-row");
+    for (var j = 0; j < rows.length; j++) {
+      rows[j].addEventListener("click", function () {
+        var id = this.getAttribute("data-id");
+        loadRevision(id);
+      });
+    }
+  }
+
+  function loadRevisions() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(revMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    setMsg(revMsg, "加载中…", "");
+    api("GET", "/api/revisions?limit=20").then(function (res) {
+      if (res.status !== 200) {
+        setMsg(revMsg, "加载失败：" + describeError(res), "err");
+        return;
+      }
+      setMsg(revMsg, "", "");
+      renderRevisions(res.data.revisions);
+    }).catch(function (err) {
+      setMsg(revMsg, "加载失败：" + String(err), "err");
+    });
+  }
+
+  function loadRevision(id) {
+    setMsg(revMsg, "加载版本 #" + id + "…", "");
+    api("GET", "/api/revisions/" + encodeURIComponent(id)).then(function (res) {
+      if (res.status !== 200) {
+        setMsg(revMsg, "加载失败：" + describeError(res), "err");
+        return;
+      }
+      editor.value = JSON.stringify(res.data.config, null, 2);
+      setMsg(revMsg, "已把版本 #" + res.data.id + " 的配置填入编辑框（尚未保存，需要点「保存」才会生效）。", "ok");
+    }).catch(function (err) {
+      setMsg(revMsg, "加载失败：" + String(err), "err");
+    });
+  }
+
+  $("btn-load").addEventListener("click", loadConfig);
+  $("btn-reload").addEventListener("click", loadConfig);
+  $("btn-save").addEventListener("click", saveConfig);
+  $("btn-revisions").addEventListener("click", loadRevisions);
+
+  loadToken();
+})();
+</script>
+</body>
+</html>

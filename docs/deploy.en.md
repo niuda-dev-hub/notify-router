@@ -62,6 +62,7 @@ This applies the files under `migrations/` in order:
 
 - `0001_init.sql` → `deliveries`, `outbox` (with two indexes)
 - `0002_thread_anchors.sql` → `thread_anchors` (Feishu topic anchoring)
+- `0003_config.sql` → `config` (single row, effective config), `config_revisions` (revision history)
 
 `--remote` targets the production D1 database; use `--local` for local
 development.
@@ -73,7 +74,8 @@ development.
 | Name | Kind | Required | Default | Purpose |
 | --- | --- | --- | --- | --- |
 | `GITHUB_WEBHOOK_SECRET` | secret | yes | — | HMAC secret for `X-Hub-Signature-256`; when unset, `POST /gh` returns `500 {"error":"webhook_secret_not_configured"}` |
-| `ROUTES_JSON` | secret | yes | — | Routing rules + mention mapping (JSON string). **A single secret is capped at 5.1 kB**, see below |
+| `ROUTES_JSON` | secret | no (ignored once D1 has a config; fallback only) | — | Routing rules + mention mapping (JSON string). Not read once the D1 `config` table has a row; only a fallback while D1 is empty. The 5.1 kB limit **no longer applies (config lives in D1)**, see 3.3 |
+| `ADMIN_TOKEN` | secret | when using the admin API / admin page | — | Bearer token for the admin API (`/api/*`) and admin page `/`; when unset every `/api/*` returns `503 {"error":"admin_token_not_configured"}` |
 | `FEISHU_APP_ID` | secret | when using Feishu | — | Feishu self-built app App ID |
 | `FEISHU_APP_SECRET` | secret | when using Feishu | — | Feishu self-built app App Secret |
 | `TELEGRAM_BOT_TOKEN` | secret | when using Telegram | — | Telegram bot token |
@@ -90,7 +92,8 @@ FEISHU_APP_ID and FEISHU_APP_SECRET`).
 
 ```bash
 npx wrangler secret put GITHUB_WEBHOOK_SECRET   # paste interactively; must equal the GitHub webhook Secret
-npx wrangler secret put ROUTES_JSON             # paste the rules JSON
+npx wrangler secret put ROUTES_JSON             # paste the rules JSON (ignored once D1 has a config)
+npx wrangler secret put ADMIN_TOKEN             # admin API / admin page token; generate with openssl rand -hex 32
 npx wrangler secret put FEISHU_APP_ID
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
@@ -118,11 +121,18 @@ List configured secret names (values are never shown):
 npx wrangler secret list
 ```
 
-### 3.3 The 5.1 kB limit on `ROUTES_JSON`
+### 3.3 The 5.1 kB limit on `ROUTES_JSON` (no longer applies — config lives in D1)
+
+> **Current state**: routes and mention mappings now live in the D1 `config`
+> table (migration `0003_config.sql`), and every save appends to
+> `config_revisions`. Storing rules in D1 **removes the 5.1 kB single-secret
+> limit**; `ROUTES_JSON` is only a fallback while D1 has no config row. The
+> section below applies only while you still rely on the `ROUTES_JSON` fallback
+> (e.g. a fresh deployment before importing config).
 
 Cloudflare caps a single secret / variable at **5.1 kB**. Going over fails with
 `code: 10054` (`Text binding 'ROUTES_JSON' is too large … exceeds the limit of
-5.1 kB`). Therefore:
+5.1 kB`). If you still need the `ROUTES_JSON` fallback:
 
 - **Minify the JSON to one line** before uploading (no indentation, no
   newlines):
@@ -138,9 +148,65 @@ Cloudflare caps a single secret / variable at **5.1 kB**. Going over fails with
   the work across multiple Worker instances.
 
 `routes.example.json` is a template only (fake ids, never loaded at runtime).
-For rule syntax see [usage.en.md](usage.en.md#2-full-routes_json-schema).
+For rule syntax see [usage.en.md](usage.en.md#2-config-schema-d1-config-table--routes_json-fallback).
 
-### 3.4 Setting `OUTBOX_MAX_ATTEMPTS` (optional var)
+### 3.4 Importing the existing `ROUTES_JSON` into D1
+
+Once the version with migration `0003` is deployed and `ADMIN_TOKEN` is set,
+import the current rules into D1 (after that `ROUTES_JSON` is no longer read and
+stays only as a fallback):
+
+```bash
+HOST='https://notify-router.example.workers.dev'
+ADMIN_TOKEN='replace with your ADMIN_TOKEN'
+
+curl -sS -X PUT "$HOST/api/config" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{
+    "note": "imported from ROUTES_JSON",
+    "config": {
+      "mentions": {
+        "logins": {
+          "octocat": { "feishu": "ou_00000000000000000000000000000000", "telegram": "octocat_demo" }
+        },
+        "default": {
+          "feishu": [{ "id": "ou_00000000000000000000000000000002", "name": "On call" }],
+          "telegram": ["oncall_demo"]
+        }
+      },
+      "routes": [
+        {
+          "name": "PR ready for review → Feishu",
+          "match": {
+            "repo": ["example-org/*"],
+            "event": ["pull_request"],
+            "action": ["opened", "ready_for_review"],
+            "filters": { "draft": false, "branch": "main" }
+          },
+          "mention": ["author", "reviewer"],
+          "channels": [{ "type": "feishu", "target": "oc_00000000000000000000000000000000" }]
+        }
+      ]
+    }
+  }'
+# expect: {"ok":true,"updated_at":"2026-01-01T00:00:00.000Z","routes":1}
+```
+
+A valid config returns `200 {"ok":true,"updated_at":"…","routes":<count>}` and
+writes both `config` and one `config_revisions` row; an invalid config returns
+`400 {"error":"invalid_config","message":"…"}` (with the field path) and writes
+nothing. Confirm it is active:
+
+```bash
+curl -sS "$HOST/api/config" -H "Authorization: Bearer $ADMIN_TOKEN"
+# source should be "d1"
+```
+
+You can also open the admin page `$HOST/` (enter the same token) to load, edit
+the JSON, save and browse revisions.
+
+### 3.5 Setting `OUTBOX_MAX_ATTEMPTS` (optional var)
 
 The default is 5 and usually needs no change. To override, add to
 `wrangler.toml`:
@@ -164,6 +230,7 @@ npx wrangler deploy
 - `name = "notify-router"`, `main = "src/index.ts"`, `compatibility_date = "2026-12-01"`
 - `workers_dev = true` → the Worker gets `https://notify-router.<your-subdomain>.workers.dev`
 - `[triggers] crons = ["*/5 * * * *"]` → `scheduled()` retries the outbox every 5 minutes
+- `[assets] directory = "./web"`, `binding = "ASSETS"` → the admin page `/` is served from `web/index.html` (no `not_found_handling`, so `/gh` 404s are not swallowed)
 - `[observability] enabled = true` → Workers Logs
 
 To use your own domain, bind it in the dashboard (Worker → Settings → Domains &
@@ -191,8 +258,7 @@ npm run deploy:dry-run # wrangler deploy --dry-run --outdir .wrangler-dry
 
 ## 5. GitHub side
 
-The Payload URL is always `https://<your-worker-host>/gh` (not `/`; the root
-path returns 404). `Content type` must be `application/json` (the Worker
+The Payload URL is always `https://<your-worker-host>/gh` (not `/`; the root path is the admin page). `Content type` must be `application/json` (the Worker
 verifies the **raw body bytes**; `application/x-www-form-urlencoded` will fail
 verification). The Secret must be **identical** to the Worker's
 `GITHUB_WEBHOOK_SECRET`.
@@ -237,6 +303,13 @@ distinguish repository-level from organization-level webhooks: it only looks at
 ## 6. Post-deploy verification checklist
 
 Run these in order; deployment is complete when all pass.
+
+### 6.0 Admin page
+
+Open `https://<host>/` — the Chinese admin page should load. Enter
+`ADMIN_TOKEN` and click "加载配置"; the rule summary should appear (right after
+deploying, before importing config, the source reads `secret 回落（ROUTES_JSON）`;
+after [3.4](#34-importing-the-existing-routes_json-into-d1) it reads D1).
 
 ### 6.1 Health check
 
@@ -335,7 +408,7 @@ npx wrangler deploy
 ```
 
 `npm ci` installs exactly what `package-lock.json` pins. Migrations are
-additive (`0001` → `0002`); re-running `migrations apply` only applies files
+additive (`0001` → `0002` → `0003`); re-running `migrations apply` only applies files
 that have not been applied yet.
 
 ### 7.2 Inspect and roll back
@@ -372,8 +445,11 @@ Signature verification failed. Check, in order:
 ### 8.2 Secret too large (5.1 kB, error 10054)
 
 `wrangler secret put ROUTES_JSON` or `wrangler deploy` fails with `code: 10054`
-/ `exceeds the limit of 5.1 kB`. Minify the JSON (`jq -c .`) and trim rules —
-see [3.3](#33-the-51-kb-limit-on-routes_json).
+/ `exceeds the limit of 5.1 kB`. This is a limit of the `ROUTES_JSON` fallback
+path; once the config is imported into D1 it no longer applies (see
+[3.4](#34-importing-the-existing-routes_json-into-d1)). If you still rely on the
+fallback, minify the JSON (`jq -c .`) and trim rules — see
+[3.3](#33-the-51-kb-limit-on-routes_json-no-longer-applies--config-lives-in-d1).
 
 ### 8.3 Outbox row is `dead`
 
@@ -446,7 +522,12 @@ Cloudflare's edge without depending on workers.dev) for better stability.
 | `400 {"error":"missing_event"}` | `X-GitHub-Event` header missing |
 | `400 {"error":"missing_delivery"}` | `X-GitHub-Delivery` header missing |
 | `400 {"error":"invalid_json"}` | Body is not valid JSON |
-| `404 {"error":"not_found"}` | Wrong path or method (only `POST /gh` and `GET /health`) |
+| `404 {"error":"not_found"}` | Wrong path or method (`POST /gh`, `GET /health` and `/api/*` are handled by the Worker; everything else goes to `ASSETS` static files) |
+| `503 {"error":"admin_token_not_configured"}` | `ADMIN_TOKEN` is not set; every `/api/*` returns this |
+| `401 {"error":"unauthorized"}` | Admin API request missing `Authorization: Bearer <ADMIN_TOKEN>` or wrong token |
+| `400 {"error":"invalid_config","message":"…"}` | `PUT /api/config` `config` failed validation (`message` carries the field path); nothing written |
+| `400 {"error":"invalid_body"}` | `PUT /api/config` body is not valid JSON / not an object / missing `config` |
+| `400 {"error":"invalid_limit"}` | `GET /api/revisions` `limit` is not an integer in 1–100 |
 | `500 {"error":"webhook_secret_not_configured"}` | `GITHUB_WEBHOOK_SECRET` is not set |
 | `500 {"error":"storage_unavailable"}` | Writing `deliveries` to D1 failed (binding, deleted DB, quota) |
-| 200 `accepted` but no notification | No rule matched; or `ROUTES_JSON` is invalid (logs show `notify-router: delivery processing failed` + `invalid ROUTES_JSON: …` with the field path); or the channel send failed and sits in the outbox (see 8.3) |
+| 200 `accepted` but no notification | No rule matched; or the config is invalid (D1 row or `ROUTES_JSON` failed validation; logs show `notify-router: delivery processing failed` + `invalid config: …` / `invalid ROUTES_JSON: …` with the field path); or the channel send failed and sits in the outbox (see 8.3) |

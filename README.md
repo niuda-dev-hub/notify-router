@@ -20,7 +20,7 @@
 
 ## 这是什么
 
-`notify-router` 是一个小而自托管的 webhook 通知路由。它在 `POST /gh` 接收 GitHub webhook，对**原始请求体**做 HMAC 签名校验，按存在 secret（`ROUTES_JSON`）里的规则过滤，然后把通知分发到一个或多个渠道适配器：**飞书**（自建应用）、**Telegram**、**通用 webhook**。
+`notify-router` 是一个小而自托管的 webhook 通知路由。它在 `POST /gh` 接收 GitHub webhook，对**原始请求体**做 HMAC 签名校验，按存在 D1（`config` 表，没配置时回落到 `ROUTES_JSON` secret）里的规则过滤，然后把通知分发到一个或多个渠道适配器：**飞书**（自建应用）、**Telegram**、**通用 webhook**。规则可以在管理页 `/` 或管理 API（`/api/config`）里改，每次保存都会留一个版本。
 
 ## 为什么
 
@@ -32,8 +32,9 @@ GitHub 不会自动重发失败的 webhook，免费的 Actions 分钟也会用�
 - **幂等去重**：`X-GitHub-Delivery` 写入 `deliveries`（`INSERT OR IGNORE`），重复投递直接回 `duplicate`。
 - **快速应答**：验签、落库后立刻返回 200；路由、渲染、首次发送在 `ctx.waitUntil()` 里执行。
 - **D1 outbox 重试**：发送失败进 `outbox`，cron（每 5 分钟）按指数退避重试，超过 `OUTBOX_MAX_ATTEMPTS`（默认 5）标 `dead`。
-- **规则即配置**：路由规则和 @ 人映射都在 `ROUTES_JSON` secret 里，`routes.example.json` 只是假 ID 模板，运行时不会加载。
-- **强校验**：`ROUTES_JSON` 解析严格，未知过滤键、空数组、空字符串、不可能命中的过滤条件都会在解析时报错并给出字段路径，不会静默放宽成无条件匹配。
+- **规则存 D1，带版本历史**：路由规则和 @ 人映射存在 D1 的 `config` 表（单行，`id = 1`），每次保存追加一行到 `config_revisions`。`ROUTES_JSON` secret 只在 D1 还没有配置时回落；`routes.example.json` 只是假 ID 模板，运行时不会加载。
+- **管理 API + 管理页**：`/api/config`（GET/PUT）、`/api/revisions`、`/api/revisions/{id}`，用 `Authorization: Bearer <ADMIN_TOKEN>` 鉴权；`/` 是托管在 Workers 静态资源上的中文管理页，能看规则摘要、改整份 JSON、看历史版本。
+- **强校验**：配置解析严格（D1、secret、API 走同一套校验器），未知过滤键、空数组、空字符串、不可能命中的过滤条件都会报错并给出字段路径，不会静默放宽成无条件匹配。
 - **飞书话题锚定**：同一「群 × 仓库 × 事件类型」的后续消息回复在首条消息的话题下；需要人处理的事件（`ready_for_review`、审核被撤销、CI 失败/超时）每次开新话题。
 - **@ 人**：`mention` 支持 `actor` / `author` / `assignee` / `reviewer` 和固定 GitHub login，按渠道映射到飞书 open_id / Telegram username；映射不到时回落 `mentions.default`。
 - **多通道**：飞书自建应用（`post` 富文本 + 真实 `at`）、Telegram（HTML）、通用 webhook（JSON，可选 HMAC 签名）。
@@ -83,12 +84,13 @@ npm install
 # 1. 建 D1 库，把打印的 database_id 填进 wrangler.toml
 npx wrangler d1 create notify-router
 
-# 2. 应用迁移（deliveries + outbox + thread_anchors）
+# 2. 应用迁移（deliveries + outbox + thread_anchors + config / config_revisions）
 npx wrangler d1 migrations apply notify-router --remote
 
 # 3. secrets
 npx wrangler secret put GITHUB_WEBHOOK_SECRET   # 与 GitHub webhook 里的 Secret 相同
-npx wrangler secret put ROUTES_JSON             # 规则，参考 routes.example.json
+npx wrangler secret put ROUTES_JSON             # 规则，参考 routes.example.json（D1 有配置后不再读取）
+npx wrangler secret put ADMIN_TOKEN             # 管理 API / 管理页 token
 npx wrangler secret put FEISHU_APP_ID
 npx wrangler secret put FEISHU_APP_SECRET
 npx wrangler secret put TELEGRAM_BOT_TOKEN
@@ -118,14 +120,15 @@ npx wrangler deploy
 | [README.en.md](README.en.md) | English overview |
 | [docs/deploy.md](docs/deploy.md) | 从零部署：D1、secrets、GitHub webhook、验证、升级/回滚、排障 |
 | [docs/deploy.en.md](docs/deploy.en.md) | Deployment guide (English) |
-| [docs/usage.md](docs/usage.md) | 使用：生命周期、`ROUTES_JSON` schema、场景配方、@ 人、话题锚定、HTTP API、D1 表 |
+| [docs/usage.md](docs/usage.md) | 使用：生命周期、配置 schema、场景配方、@ 人、话题锚定、HTTP API（含管理 API）、D1 表 |
 | [docs/usage.en.md](docs/usage.en.md) | Usage guide (English) |
 | [routes.example.json](routes.example.json) | 假 ID 的规则模板（运行时不会加载） |
 | [LICENSE](LICENSE) | MIT |
 
 ## 非目标（v1）
 
-- 不做管理界面、规则编辑器、管理 API。
+- 不做逐字段的表单式规则编辑器（管理页只提供整份 JSON 编辑 + 规则摘要）。
+- 不做 MCP server。
 - 不用 KV、Cloudflare Queues、Durable Objects。
 - 除 GitHub webhook 之外没有别的来源。
 - 不触发部署或 CI（本项目不消耗免费 Actions 分钟，仓库里没有 workflow）。

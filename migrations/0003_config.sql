@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS config_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  json TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
