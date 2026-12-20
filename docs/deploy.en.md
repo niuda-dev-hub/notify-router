@@ -63,6 +63,7 @@ This applies the files under `migrations/` in order:
 - `0001_init.sql` → `deliveries`, `outbox` (with two indexes)
 - `0002_thread_anchors.sql` → `thread_anchors` (Feishu topic anchoring)
 - `0003_config.sql` → `config` (single row, effective config), `config_revisions` (revision history)
+- `0004_settings.sql` → `settings` (key-value settings table: GitHub token and other admin settings)
 
 `--remote` targets the production D1 database; use `--local` for local
 development.
@@ -203,8 +204,11 @@ curl -sS "$HOST/api/config" -H "Authorization: Bearer $ADMIN_TOKEN"
 # source should be "d1"
 ```
 
-You can also open the admin page `$HOST/` (enter the same token) to load, edit
-the JSON, save and browse revisions.
+You can also open the admin page `$HOST/` (enter the same token) to load the
+config, edit subscriptions with repository cards (first save a GitHub token in
+the "GitHub 接入" card), save and browse revisions; rules cards cannot express
+are kept as per-card advanced rules, and the advanced mode still has the whole
+JSON. The GitHub token lives in the D1 `settings` table, not a Worker secret.
 
 ### 3.5 Setting `OUTBOX_MAX_ATTEMPTS` (optional var)
 
@@ -307,9 +311,13 @@ Run these in order; deployment is complete when all pass.
 ### 6.0 Admin page
 
 Open `https://<host>/` — the Chinese admin page should load. Enter
-`ADMIN_TOKEN` and click "加载配置"; the rule summary should appear (right after
-deploying, before importing config, the source reads `secret 回落（ROUTES_JSON）`;
-after [3.4](#34-importing-the-existing-routes_json-into-d1) it reads D1).
+`ADMIN_TOKEN` and click "加载配置"; the config source and repository cards
+should appear (right after deploying, before importing config, the source reads
+`secret 回落（ROUTES_JSON）`; after
+[3.4](#34-importing-the-existing-routes_json-into-d1) it reads D1). Enter a
+GitHub token in "GitHub 接入" and click "保存并验证"; it should show the
+connected `<login>`, scopes and repository count. The collapsed "高级模式"
+still contains the whole JSON editor and revision history.
 
 ### 6.1 Health check
 
@@ -408,7 +416,7 @@ npx wrangler deploy
 ```
 
 `npm ci` installs exactly what `package-lock.json` pins. Migrations are
-additive (`0001` → `0002` → `0003`); re-running `migrations apply` only applies files
+additive (`0001` → `0002` → `0003` → `0004`); re-running `migrations apply` only applies files
 that have not been applied yet.
 
 ### 7.2 Inspect and roll back

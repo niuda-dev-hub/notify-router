@@ -392,6 +392,10 @@ cron scheduled()（*/5 * * * *）
 | `PUT` | `/api/config` | body `{"config":{…},"note":"可选"}`；`200 {"ok":true,"updated_at":"…","routes":<条数>}`；非法 → `400 {"error":"invalid_config","message":"…"}`；body 不对 → `400 {"error":"invalid_body"}` |
 | `GET` | `/api/revisions?limit=20` | `200 {"revisions":[{"id","created_at","note","routes"}]}`，新的在前；`limit` 默认 20、最大 100，非法 → `400 {"error":"invalid_limit"}` |
 | `GET` | `/api/revisions/{id}` | `200 {"id","created_at","note","config":{…}}`；不存在 → `404 {"error":"not_found"}` |
+| `PUT` | `/api/github/token` | body `{"token":"…"}`；用该 token 调 GitHub `/user` + `/user/repos?per_page=1` + `/user/orgs` 验证，成功 `200 {"ok":true,"login":"…","scopes":[…],"orgs":[…],"last4":"…"}` 并把 token 写入 D1 `settings`（`github_token`）；400 `{"error":"invalid_github_token","message":"…"}`（不落库）；body 不对 `400 {"error":"invalid_body"}` |
+| `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?"}`；已配置时实时调 GitHub `GET /user` 复验 |
+| `GET` | `/api/github/repos` | 用存好的 token 拉 `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member`（最多 3 页），按 `full_name` 去重排序 → `200 {"repos":[{"full_name","private","archived","description"}]}`；未配置 token `400 {"error":"github_token_not_configured"}` |
+| `GET` | `/api/feishu/chats` | 用 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 换 tenant token 调 `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`；失败或未配凭据 `200 {"chats":[],"error":"…"}`（页面回退手填 target） |
 | `GET` | `/` | 管理页（Workers 静态资源，见 6.2） |
 | 其它 | 任意 | `404 {"error":"not_found"}`（`/gh`、`/health`、`/api/*` 由 Worker 处理，其余交给 `ASSETS` 静态资源；没有 `ASSETS` 绑定时一律 404） |
 
@@ -412,6 +416,7 @@ cron scheduled()（*/5 * * * *）
 - `ADMIN_TOKEN` 没配 → 所有 `/api/*` 回 `503 {"error":"admin_token_not_configured"}`。
 - 缺头 / 不是 `Bearer …` / token 不对 → `401 {"error":"unauthorized"}`。
 - 未知 `/api/*` 路径或方法 → `404 {"error":"not_found"}`。
+- 新增的 GitHub / 飞书端点同样走 `ADMIN_TOKEN` 鉴权；**任何响应和日志都不出现明文 GitHub token**（只回 `last4`，上游错误消息里回显的 token 会被替换成 `***`）。
 
 `PUT /api/config` 的行为：
 
@@ -422,15 +427,30 @@ cron scheduled()（*/5 * * * *）
 
 `GET /api/config` 的 `source` 告诉你当前生效配置来自哪里：`d1` 表示读的 `config` 表（`updated_at` 是该行时间），`secret` 表示 D1 还没配置、回落到 `ROUTES_JSON`（`updated_at` 为 `null`）。
 
+`PUT /api/github/token` 的行为：
+
+- body `{"token":"…"}`；用该 token 依次调 GitHub `GET /user`（取 `login` 与 `x-oauth-scopes` 响应头）、`GET /user/repos?per_page=1`、`GET /user/orgs` 验证权限；成功 → 把 token 写入 D1 `settings` 表（`key = github_token`）并回 `200 {"ok":true,"login":"…","scopes":[…],"orgs":[…],"last4":"…"}`。
+- GitHub 返回 401/403 → `400 {"error":"invalid_github_token","message":"<GitHub 原话>"}` 且**不写库**；其它 GitHub 失败 → `502 {"error":"github_unavailable","message":"…"}`。
+- body 不是合法 JSON / 不是对象 / 缺 `token` 或非字符串 → `400 {"error":"invalid_body"}`；空 token → `400 {"error":"invalid_github_token","message":"token is required"}`。
+
+`GET /api/github/status`：没配 token → `{"configured":false,"valid":false}`；已配置则实时调一次 GitHub `GET /user`，有效 → `{"configured":true,"valid":true,"login":"…","scopes":[…],"last4":"…"}`，失效/吊销 → `{"configured":true,"valid":false,"last4":"…","message":"…"}`（仍为 200）。
+
+`GET /api/github/repos`：用存好的 token 拉 `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member`，最多 3 页，按 `full_name` 去重排序，回 `{"repos":[{"full_name","private","archived","description"}]}`；没配 token → `400 {"error":"github_token_not_configured"}`。
+
+`GET /api/feishu/chats`：用 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 换 tenant token，调 `/open-apis/im/v1/chats?page_size=100`，回 `200 {"chats":[{"chat_id","name"}]}`；凭据缺失或飞书失败 → `200 {"chats":[],"error":"…"}`（页面回退手填 target，不抛 500）。
+
 ### 6.2 管理页（`/`）
 
-`/` 由 `web/index.html` 提供（单文件、内联 CSS/JS、无外部 CDN，离线可用，中文界面）：
+`/` 由 `web/index.html` 提供（单文件、内联 CSS/JS、无外部 CDN / 外链依赖，离线可用，中文界面）：
 
-1. 填管理 token（只存 `sessionStorage`，页面重开要重填）。
-2. 「加载配置」→ `GET /api/config`，显示来源与更新时间。
-3. 规则摘要列表：每条显示 `name`、`repo`、`event`、`action`、`filters`、`channels`（type + target）、`mention`。
-4. 整份配置 JSON 编辑框 +「保存」→ `PUT /api/config`；400 时把 `message` 原文显示出来；成功后刷新摘要。
-5. 历史版本列表 → 点某一版 `GET /api/revisions/{id}`，把它的 `config` 填进编辑框（只填不自动保存）。
+1. 填管理 token（只存 `sessionStorage`，页面重开要重填），点「加载配置」→ `GET /api/config`，显示来源与更新时间。
+2. 「GitHub 接入」卡片：填 GitHub token 点「保存并验证」→ `PUT /api/github/token`；已配置时自动 `GET /api/github/status` 显示「已连接 `<login>` · 权限 `<scopes>` · 可见 N 个仓库」，失效标红。
+3. 仓库列表：`GET /api/github/repos` 展示（带搜索框），勾选要订阅的仓库 → 生成对应仓库卡片。
+4. 仓库卡片（每仓一张，可展开）：**通知类型**（PR / Issue / CI 失败 / Release 四种复选）、**通知渠道**（可多个：feishu 下拉选 `GET /api/feishu/chats` 的群，列表不可用时手填 chat_id；telegram 填 chat id；webhook 填 URL）、**是否需要 @人**（开关 + `author` / `assignee` / `reviewer` / 指定 GitHub 登录名；固定登录名须已在 `config.mentions.logins` 里，不在时保存前提示）、「应用到全部」（把这张卡片的通知类型 / 通知渠道 / @人 复制到其它卡片，只改页面状态，点保存才落库）、「取消订阅（移出卡片）」。
+5. 「保存卡片配置」→ 卡片状态生成 `routes` 后 `PUT /api/config`（仍走服务端严格校验、版本历史、`updated_at`）；成功后可继续编辑或刷新。
+6. 折叠的「高级模式」保留整份配置 JSON 编辑框（`mentions.logins` / `mentions.default` 仍在这里改）与「按 JSON 保存」；历史版本列表点某一版 → `GET /api/revisions/{id}` 回填到卡片与高级 JSON（只填不自动保存）。
+
+向后兼容：已有配置加载后不做修改直接保存语义等价。可辨认的规则折叠成卡片；卡片表达不了的特殊规则（例如 `hive-erp` 的 `ready_for_review` → @指定登录名）原样保留为卡片的高级规则；卡片生成的 PR action 集合会自动避开这些保留规则已覆盖的 action，避免同一事件双发。
 
 `wrangler.toml` 的 `[assets]` 把 `./web` 作为静态资源绑定为 `ASSETS`，并**故意不设 `not_found_handling`**（SPA fallback 会把 `/gh` 的 404 变成 index.html）。`/gh`、`/health`、`/api/*` 由 Worker 先处理，其余路径才交给 `ASSETS.fetch`。
 
@@ -490,6 +510,10 @@ Telegram 细节：标题加粗、正文逐行转义 HTML（`& < > "`），URL �
 
 - `config`：单行表（`id INTEGER PRIMARY KEY CHECK (id = 1)`），`json`（整份 `RouterConfig` 的规范化 JSON 字符串，形状同 `routes.example.json`）、`updated_at`（ISO 时间戳）。当前生效的配置。
 - `config_revisions`：`id`（自增 PK）、`json`、`note`（可空）、`created_at`。每次保存追加一行，新的在前（`ORDER BY id DESC`）。
+
+`migrations/0004_settings.sql`：
+
+- `settings`：`key`（TEXT 主键）、`value`、`updated_at`（ISO 时间戳）的键值表。目前存 `github_token`（GitHub 访问令牌；接口只回 `last4`，响应和日志不出现明文）。
 
 读取顺序（`loadConfig`）：D1 `config` 有行 → 用它（`source = "d1"`）；没行 → 回落 `env.ROUTES_JSON`（`source = "secret"`）；两样都没有 → 抛错（`invalid ROUTES_JSON: ROUTES_JSON is empty`）。
 

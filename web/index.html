@@ -14,6 +14,7 @@
     --accent: #2563eb;
     --danger: #b42318;
     --ok: #067647;
+    --warn: #b54708;
     --code-bg: #f0f2f5;
   }
   * { box-sizing: border-box; }
@@ -39,11 +40,19 @@
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   input[type="password"], input[type="text"] {
     flex: 1 1 260px;
-    min-width: 220px;
+    min-width: 180px;
     padding: 8px 10px;
     border: 1px solid var(--border);
     border-radius: 6px;
     font-size: 14px;
+  }
+  select {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 14px;
+    background: #fff;
+    color: var(--text);
   }
   button {
     padding: 8px 14px;
@@ -55,10 +64,12 @@
     cursor: pointer;
   }
   button.secondary { background: #fff; color: var(--accent); }
+  button.danger { border-color: var(--danger); color: var(--danger); }
+  button.small { padding: 4px 10px; font-size: 13px; }
   button:disabled { opacity: 0.55; cursor: not-allowed; }
   textarea {
     width: 100%;
-    min-height: 360px;
+    min-height: 300px;
     padding: 10px;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -72,18 +83,9 @@
   .msg { font-size: 13px; margin-top: 8px; white-space: pre-wrap; word-break: break-word; }
   .msg.ok { color: var(--ok); }
   .msg.err { color: var(--danger); }
-  .rule {
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 10px 12px;
-    margin-bottom: 10px;
-    background: #fff;
-  }
-  .rule-head { font-weight: 600; margin-bottom: 6px; }
-  .rule-body { font-size: 13px; }
-  .kv { display: flex; gap: 6px; margin: 2px 0; }
-  .kv .k { color: var(--muted); flex: 0 0 72px; }
-  .kv .v { flex: 1; word-break: break-word; }
+  .msg.small { font-size: 12px; }
+  .empty { color: var(--muted); font-size: 13px; }
+  .muted { color: var(--muted); }
   code {
     background: var(--code-bg);
     padding: 1px 4px;
@@ -96,13 +98,55 @@
   th { color: var(--muted); font-weight: 500; }
   tr.rev-row { cursor: pointer; }
   tr.rev-row:hover { background: #f0f6ff; }
-  .empty { color: var(--muted); font-size: 13px; }
+  .repo-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 4px 12px;
+    max-height: 300px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px;
+    background: #fff;
+  }
+  .repo-item { display: flex; gap: 6px; align-items: center; font-size: 13px; min-width: 0; }
+  .repo-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .repo-item .desc { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: #eef2ff;
+    color: #3730a3;
+  }
+  .badge.warn { background: #fef3c7; color: var(--warn); }
+  .repo-card { padding: 0; overflow: hidden; }
+  .repo-card > summary {
+    padding: 12px 16px;
+    cursor: pointer;
+    font-weight: 600;
+    background: #fafbfc;
+    border-bottom: 1px solid var(--border);
+  }
+  .repo-card .card-body { padding: 12px 16px 16px; }
+  .section-title { font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+  .section-title:first-child { margin-top: 0; }
+  .checks { display: flex; gap: 8px 16px; flex-wrap: wrap; font-size: 13px; }
+  .checks label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .channels { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .channel-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .channel-row select, .channel-row input { flex: 1 1 200px; }
+  .card-actions { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  details.advanced > summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr; gap: 10px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>notify-router 管理页</h1>
-  <p class="sub">规则存在 D1（config 表），修改会写入版本历史。所有操作都需要管理 token（ADMIN_TOKEN）。</p>
+  <p class="sub">规则存在 D1（config 表），修改会写入版本历史。所有操作都需要管理 token（ADMIN_TOKEN）。GitHub token 只保存在服务端 D1，页面只显示尾号。</p>
 
   <div class="card">
     <h2>1. 管理 token</h2>
@@ -115,46 +159,642 @@
   </div>
 
   <div class="card">
-    <h2>2. 当前规则摘要</h2>
-    <div id="rules"><span class="empty">尚未加载。</span></div>
+    <h2>2. GitHub 接入</h2>
+    <div class="row">
+      <input id="github-token" type="password" placeholder="输入 GitHub Personal Access Token（保存后仅显示尾号）" autocomplete="off">
+      <button id="btn-save-github">保存并验证</button>
+    </div>
+    <div id="github-status" class="msg"></div>
+    <div id="github-msg" class="msg"></div>
   </div>
 
   <div class="card">
-    <h2>3. 配置 JSON（整份编辑）</h2>
-    <textarea id="editor" spellcheck="false" placeholder='{"mentions": {...}, "routes": [...]}'></textarea>
-    <div class="row" style="margin-top:10px;">
+    <h2>3. 仓库列表（勾选要订阅的仓库）</h2>
+    <div class="row" style="margin-bottom:8px;">
+      <input id="repo-search" type="text" placeholder="搜索仓库名或描述…" autocomplete="off">
+    </div>
+    <div id="repos"><span class="empty">配置并验证 GitHub token 后加载仓库列表；已加载配置中的仓库也会直接显示为下方卡片。</span></div>
+  </div>
+
+  <div class="card">
+    <h2>4. 仓库订阅卡片</h2>
+    <div id="card-msg" class="msg"></div>
+    <div id="cards" style="margin-top:10px;"><span class="empty">加载配置后在这里编辑仓库卡片。</span></div>
+  </div>
+
+  <div class="card">
+    <h2>5. 保存</h2>
+    <div class="row">
       <input id="note" type="text" placeholder="保存说明（可选，写入版本历史）">
-      <button id="btn-save">保存</button>
-      <button id="btn-reload" class="secondary">重新加载当前配置</button>
+      <button id="btn-save-cards">保存卡片配置</button>
     </div>
     <div id="save-msg" class="msg"></div>
+    <div class="hint">保存走 <code>PUT /api/config</code>：服务端仍会严格校验，并把旧版本追加到版本历史。</div>
   </div>
 
   <div class="card">
-    <h2>4. 历史版本</h2>
-    <div class="row" style="margin-bottom:10px;">
-      <button id="btn-revisions" class="secondary">刷新历史版本</button>
-    </div>
-    <div id="revisions"><span class="empty">尚未加载。</span></div>
-    <div id="rev-msg" class="msg"></div>
+    <details class="advanced" id="advanced-card">
+      <summary>6. 高级模式（整份 JSON 与历史版本）</summary>
+      <p class="hint">mentions.logins / mentions.default 仍在这里编辑；保存前请确保 JSON 合法。</p>
+      <textarea id="advanced-json" spellcheck="false" placeholder='{"mentions": {...}, "routes": [...]}'></textarea>
+      <div class="row" style="margin-top:10px;">
+        <button id="btn-save-json" class="secondary">按 JSON 保存</button>
+        <button id="btn-reload-json" class="secondary">从服务端重新加载</button>
+      </div>
+      <div id="json-msg" class="msg"></div>
+
+      <div class="row" style="margin-top:18px; margin-bottom:10px;">
+        <h2 style="margin:0; font-size:15px;">历史版本</h2>
+        <button id="btn-revisions" class="secondary small">刷新历史版本</button>
+      </div>
+      <div id="revisions"><span class="empty">尚未加载。</span></div>
+      <div id="rev-msg" class="msg"></div>
+    </details>
   </div>
 </div>
 
+<script id="notify-router-config-model">
+(function (global) {
+  "use strict";
+
+  var TYPE_ORDER = ["pr", "issue", "ci", "release"];
+  var TYPES = {
+    pr: { label: "PR", event: "pull_request", actions: ["opened", "reopened", "ready_for_review", "closed"] },
+    issue: { label: "Issue", event: "issues", actions: ["opened", "reopened", "closed"] },
+    ci: {
+      label: "CI 失败",
+      event: "workflow_run",
+      actions: ["completed"],
+      filters: { conclusion: ["failure", "timed_out"] },
+    },
+    release: { label: "Release", event: "release", actions: ["published"] },
+  };
+  var MENTION_KEYWORDS = ["actor", "author", "assignee", "reviewer"];
+  var CHANNEL_TYPES = ["feishu", "telegram", "webhook"];
+
+  function clone(value) {
+    if (value === undefined) return undefined;
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function toArray(value) {
+    if (value === undefined || value === null) return undefined;
+    if (Array.isArray(value)) return value.slice();
+    if (typeof value === "string") return [value];
+    return undefined;
+  }
+
+  function sameSet(list, expected) {
+    var arr = toArray(list) || [];
+    if (arr.length !== expected.length) return false;
+    var seen = {};
+    for (var i = 0; i < arr.length; i++) {
+      if (typeof arr[i] !== "string") return false;
+      if (expected.indexOf(arr[i]) === -1) return false;
+      if (seen[arr[i]]) return false;
+      seen[arr[i]] = true;
+    }
+    return true;
+  }
+
+  function emptyFilters(filters) {
+    if (filters === undefined || filters === null) return true;
+    if (typeof filters !== "object" || Array.isArray(filters)) return false;
+    return Object.keys(filters).length === 0;
+  }
+
+  function concreteRepo(repoList) {
+    var list = toArray(repoList);
+    if (!list || list.length !== 1) return null;
+    var repo = list[0];
+    if (typeof repo !== "string") return null;
+    if (repo.indexOf("*") !== -1 || repo.indexOf("?") !== -1) return null;
+    return /^[^\/\s]+\/[^\/\s]+$/.test(repo) ? repo : null;
+  }
+
+  function classify(route) {
+    if (!route || typeof route !== "object") return null;
+    var match = route.match;
+    if (!match || typeof match !== "object") return null;
+    if (!concreteRepo(match.repo)) return null;
+    var events = toArray(match.event) || [];
+    var actions = toArray(match.action);
+    if (emptyFilters(match.filters)) {
+      if (sameSet(events, ["pull_request"]) && sameSet(actions, TYPES.pr.actions)) return "pr";
+      if (sameSet(events, ["issues"]) && sameSet(actions, TYPES.issue.actions)) return "issue";
+      if (sameSet(events, ["pull_request", "issues"]) && sameSet(actions, TYPES.pr.actions)) {
+        return "combined";
+      }
+      if (sameSet(events, ["release"]) && sameSet(actions, TYPES.release.actions)) return "release";
+      return null;
+    }
+    var filters = match.filters;
+    if (filters && typeof filters === "object" && !Array.isArray(filters)) {
+      var keys = Object.keys(filters);
+      if (keys.length === 1 && keys[0] === "conclusion" && sameSet(filters.conclusion, TYPES.ci.filters.conclusion)) {
+        if (sameSet(events, ["workflow_run"]) && sameSet(actions, TYPES.ci.actions)) return "ci";
+      }
+    }
+    return null;
+  }
+
+  function mentionSpecsOf(route) {
+    var raw = toArray(route && route.mention) || [];
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      if (typeof raw[i] === "string" && raw[i].trim()) out.push(raw[i].trim());
+    }
+    return out;
+  }
+
+  function channelList(route) {
+    if (!route || !Array.isArray(route.channels)) return [];
+    var out = [];
+    for (var i = 0; i < route.channels.length; i++) {
+      var c = route.channels[i];
+      if (c && typeof c === "object") out.push({ type: c.type, target: c.target });
+    }
+    return out;
+  }
+
+  function routeSignature(route) {
+    return JSON.stringify({
+      channels: channelList(route),
+      mention: mentionSpecsOf(route),
+    });
+  }
+
+  function newCard(repo) {
+    return {
+      repo: repo,
+      types: { pr: false, issue: false, ci: false, release: false },
+      channels: [],
+      mentionEnabled: false,
+      mentionSpecs: [],
+      extraRoutes: [],
+      _meta: {},
+    };
+  }
+
+  function defaultCard(repo) {
+    var card = newCard(repo);
+    card.types = { pr: true, issue: true, ci: true, release: true };
+    return card;
+  }
+
+  function metaName(meta) {
+    return meta && typeof meta.name === "string" ? meta.name : undefined;
+  }
+
+  function setTypeMeta(card, key, meta) {
+    card._meta = card._meta || {};
+    card._meta[key] = {
+      name: meta.name,
+      actions: meta.actions,
+      override: !!meta.override,
+      channels: meta.override ? clone(meta.channels) : undefined,
+      mentionEnabled: meta.override ? !!meta.mentionEnabled : undefined,
+      mentionSpecs: meta.override ? clone(meta.mentionSpecs) : undefined,
+    };
+  }
+
+  function sameBase(card, base) {
+    if (!base) return false;
+    var channels = Array.isArray(card.channels) ? card.channels : [];
+    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
+    return JSON.stringify(channels) === JSON.stringify(base.channels)
+      && !!card.mentionEnabled === !!base.mentionEnabled
+      && JSON.stringify(specs) === JSON.stringify(base.mentionSpecs);
+  }
+
+  function fieldsFor(card, meta) {
+    if (meta && meta.override && sameBase(card, card._base)) {
+      return {
+        channels: meta.channels || [],
+        mentionEnabled: !!meta.mentionEnabled,
+        mentionSpecs: meta.mentionSpecs || [],
+      };
+    }
+    return {
+      channels: Array.isArray(card.channels) ? card.channels : [],
+      mentionEnabled: !!card.mentionEnabled,
+      mentionSpecs: Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [],
+    };
+  }
+
+  function routesToCards(config) {
+    var cards = [];
+    var extraRoutes = [];
+    var byRepo = {};
+    var routes = config && Array.isArray(config.routes) ? config.routes : [];
+
+    for (var i = 0; i < routes.length; i++) {
+      var route = routes[i];
+      if (!route || typeof route !== "object") {
+        extraRoutes.push(clone(route));
+        continue;
+      }
+      var repo = route.match ? concreteRepo(route.match.repo) : null;
+      if (!repo) {
+        extraRoutes.push(clone(route));
+        continue;
+      }
+      if (!byRepo[repo]) {
+        byRepo[repo] = { repo: repo, routes: [] };
+        cards.push(byRepo[repo]);
+      }
+      byRepo[repo].routes.push(route);
+    }
+
+    var resultCards = [];
+    for (var g = 0; g < cards.length; g++) {
+      var group = cards[g];
+      var card = newCard(group.repo);
+      var baseSet = false;
+      var baseSig = "";
+      for (var j = 0; j < group.routes.length; j++) {
+        var r = group.routes[j];
+        var kind = classify(r);
+        if (!kind) {
+          card.extraRoutes.push(clone(r));
+          continue;
+        }
+        var sig = routeSignature(r);
+        if (!baseSet) {
+          baseSet = true;
+          baseSig = sig;
+          card.channels = clone(channelList(r));
+          card.mentionSpecs = mentionSpecsOf(r);
+          card.mentionEnabled = card.mentionSpecs.length > 0;
+        }
+
+        var override = null;
+        if (sig !== baseSig) {
+          var specs = mentionSpecsOf(r);
+          override = {
+            channels: channelList(r),
+            mentionSpecs: specs,
+            mentionEnabled: specs.length > 0,
+          };
+        }
+
+        if (kind === "combined") {
+          if (card.types.pr || card.types.issue || override) {
+            card.extraRoutes.push(clone(r));
+            continue;
+          }
+          card.types.pr = true;
+          card.types.issue = true;
+          card._meta.combined = {
+            name: typeof r.name === "string" ? r.name : undefined,
+            events: toArray(r.match.event),
+            actions: toArray(r.match.action),
+          };
+        } else {
+          if (card.types[kind]) {
+            card.extraRoutes.push(clone(r));
+            continue;
+          }
+          card.types[kind] = true;
+          setTypeMeta(card, kind, {
+            name: typeof r.name === "string" ? r.name : undefined,
+            actions: toArray(r.match.action),
+            override: !!override,
+            channels: override ? override.channels : undefined,
+            mentionEnabled: override ? override.mentionEnabled : undefined,
+            mentionSpecs: override ? override.mentionSpecs : undefined,
+          });
+        }
+      }
+      if (!baseSet && group.routes.length > 0) {
+        var seed = group.routes[0];
+        if (seed && typeof seed === "object") {
+          card.channels = clone(channelList(seed));
+          card.mentionSpecs = mentionSpecsOf(seed);
+          card.mentionEnabled = card.mentionSpecs.length > 0;
+        }
+      }
+      card._base = {
+        channels: clone(card.channels),
+        mentionEnabled: card.mentionEnabled,
+        mentionSpecs: clone(card.mentionSpecs),
+      };
+      resultCards.push(card);
+    }
+
+    return {
+      mentions: config && config.mentions !== undefined ? clone(config.mentions) : undefined,
+      cards: resultCards,
+      extraRoutes: extraRoutes,
+    };
+  }
+
+  function repoMatches(repoList, repo) {
+    var list = toArray(repoList) || [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (typeof p !== "string") continue;
+      if (p === "*") return true;
+      if (p.endsWith("/*") && repo.indexOf(p.slice(0, -1)) === 0) return true;
+      if (p === repo) return true;
+    }
+    return false;
+  }
+
+  function extraCoversAction(card, event, action) {
+    var extras = Array.isArray(card.extraRoutes) ? card.extraRoutes : [];
+    for (var i = 0; i < extras.length; i++) {
+      var extra = extras[i];
+      if (!extra || typeof extra !== "object" || !extra.match) continue;
+      if (!repoMatches(extra.match.repo, card.repo)) continue;
+      if (!emptyFilters(extra.match.filters)) continue;
+      var events = toArray(extra.match.event) || [];
+      if (events.indexOf(event) === -1) continue;
+      var actions = toArray(extra.match.action);
+      if (!actions || actions.length === 0) return true;
+      if (actions.indexOf(action) !== -1) return true;
+    }
+    return false;
+  }
+
+  function actionsFor(card, type) {
+    var canonical = TYPES[type].actions;
+    var active = {};
+    var count = 0;
+    for (var i = 0; i < canonical.length; i++) {
+      if (!extraCoversAction(card, TYPES[type].event, canonical[i])) {
+        active[canonical[i]] = true;
+        count++;
+      }
+    }
+    return { set: active, count: count };
+  }
+
+  function orderedActions(activeSet, sourceActions, canonical) {
+    var out = [];
+    var seen = {};
+    var source = Array.isArray(sourceActions) && sourceActions.length ? sourceActions : canonical;
+    for (var i = 0; i < source.length; i++) {
+      var a = source[i];
+      if (activeSet[a] && !seen[a]) {
+        out.push(a);
+        seen[a] = true;
+      }
+    }
+    for (var j = 0; j < canonical.length; j++) {
+      var b = canonical[j];
+      if (activeSet[b] && !seen[b]) {
+        out.push(b);
+        seen[b] = true;
+      }
+    }
+    return out;
+  }
+
+  function mentionField(fields) {
+    if (!fields.mentionEnabled) return undefined;
+    if (!Array.isArray(fields.mentionSpecs) || fields.mentionSpecs.length === 0) return undefined;
+    return clone(fields.mentionSpecs);
+  }
+
+  function channelsField(fields) {
+    var list = Array.isArray(fields.channels) ? fields.channels : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (c && typeof c === "object") out.push({ type: c.type, target: c.target });
+    }
+    return out;
+  }
+
+  function buildRoute(card, name, events, actions, filters, fields) {
+    var useFields = fields || fieldsFor(card, null);
+    var route = {};
+    if (typeof name === "string") route.name = name;
+    var match = { repo: [card.repo], event: events.slice(), action: actions.slice() };
+    if (filters !== undefined) match.filters = clone(filters);
+    route.match = match;
+    var mention = mentionField(useFields);
+    if (mention !== undefined) route.mention = mention;
+    route.channels = channelsField(useFields);
+    return route;
+  }
+
+  function generateCardRoutes(card) {
+    var routes = [];
+    if (!card || typeof card !== "object" || typeof card.repo !== "string") return routes;
+    var types = card.types || {};
+    var meta = card._meta || {};
+    var pr = actionsFor(card, "pr");
+    var issue = actionsFor(card, "issue");
+    var ci = actionsFor(card, "ci");
+    var release = actionsFor(card, "release");
+
+    var prActive = !!types.pr && pr.count > 0;
+    var issueActive = !!types.issue && issue.count > 0;
+    var hasSeparateMeta = !!(meta.pr && meta.issue && !meta.combined);
+
+    if (prActive && issueActive && !hasSeparateMeta) {
+      var unionSet = {};
+      for (var a in pr.set) if (Object.prototype.hasOwnProperty.call(pr.set, a)) unionSet[a] = true;
+      for (var b in issue.set) if (Object.prototype.hasOwnProperty.call(issue.set, b)) unionSet[b] = true;
+      var unionSource = meta.combined && Array.isArray(meta.combined.actions) && meta.combined.actions.length
+        ? meta.combined.actions
+        : TYPES.pr.actions;
+      var unionActions = orderedActions(unionSet, unionSource, TYPES.pr.actions);
+      var eventOrder = ["pull_request", "issues"];
+      if (meta.combined && Array.isArray(meta.combined.events)) {
+        var stored = [];
+        for (var e = 0; e < meta.combined.events.length; e++) {
+          var ev = meta.combined.events[e];
+          if ((ev === "pull_request" || ev === "issues") && stored.indexOf(ev) === -1) stored.push(ev);
+        }
+        if (stored.indexOf("pull_request") !== -1 && stored.indexOf("issues") !== -1) eventOrder = stored;
+      }
+      var combinedName;
+      if (meta.combined) combinedName = metaName(meta.combined);
+      else if (!meta.pr && !meta.issue) combinedName = card.repo + " · PR + Issue";
+      else if (meta.pr && !meta.issue) combinedName = metaName(meta.pr);
+      else if (!meta.pr && meta.issue) combinedName = metaName(meta.issue);
+      routes.push(buildRoute(card, combinedName, eventOrder, unionActions, undefined, fieldsFor(card, meta.combined)));
+    } else {
+      if (prActive) {
+        var prName;
+        if (meta.pr) prName = metaName(meta.pr);
+        else if (meta.combined && metaName(meta.combined) !== undefined) prName = metaName(meta.combined);
+        else prName = card.repo + " · PR";
+        var prActions = orderedActions(pr.set, meta.pr && meta.pr.actions, TYPES.pr.actions);
+        routes.push(buildRoute(card, prName, ["pull_request"], prActions, undefined, fieldsFor(card, meta.pr)));
+      }
+      if (issueActive) {
+        var issueName;
+        if (meta.issue) issueName = metaName(meta.issue);
+        else if (meta.combined && metaName(meta.combined) !== undefined) issueName = metaName(meta.combined);
+        else issueName = card.repo + " · Issue";
+        var issueActions = orderedActions(issue.set, meta.issue && meta.issue.actions, TYPES.issue.actions);
+        routes.push(buildRoute(card, issueName, ["issues"], issueActions, undefined, fieldsFor(card, meta.issue)));
+      }
+    }
+
+    if (!!types.ci && ci.count > 0) {
+      var ciName = meta.ci ? metaName(meta.ci) : undefined;
+      if (!meta.ci && !meta.pr && !meta.issue && !meta.combined && !meta.release) {
+        ciName = card.repo + " · CI 失败";
+      }
+      var ciActions = orderedActions(ci.set, meta.ci && meta.ci.actions, TYPES.ci.actions);
+      routes.push(buildRoute(card, ciName, ["workflow_run"], ciActions, TYPES.ci.filters, fieldsFor(card, meta.ci)));
+    }
+    if (!!types.release && release.count > 0) {
+      var releaseName = meta.release ? metaName(meta.release) : undefined;
+      if (!meta.release && !meta.pr && !meta.issue && !meta.combined && !meta.ci) {
+        releaseName = card.repo + " · Release";
+      }
+      var releaseActions = orderedActions(release.set, meta.release && meta.release.actions, TYPES.release.actions);
+      routes.push(buildRoute(card, releaseName, ["release"], releaseActions, undefined, fieldsFor(card, meta.release)));
+    }
+    return routes;
+  }
+
+  function cardsToRoutes(model) {
+    var routes = [];
+    var cards = model && Array.isArray(model.cards) ? model.cards : [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      var generated = generateCardRoutes(card);
+      for (var j = 0; j < generated.length; j++) routes.push(generated[j]);
+      var extras = card && Array.isArray(card.extraRoutes) ? card.extraRoutes : [];
+      for (var k = 0; k < extras.length; k++) routes.push(clone(extras[k]));
+    }
+    var globalExtras = model && Array.isArray(model.extraRoutes) ? model.extraRoutes : [];
+    for (var m = 0; m < globalExtras.length; m++) routes.push(clone(globalExtras[m]));
+    var out = {};
+    if (model && model.mentions !== undefined) out.mentions = clone(model.mentions);
+    out.routes = routes;
+    return out;
+  }
+
+  function validateCards(model) {
+    var errors = [];
+    var cards = model && Array.isArray(model.cards) ? model.cards : [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i] || {};
+      var repo = typeof card.repo === "string" ? card.repo : "(未知仓库)";
+      var enabled = [];
+      for (var t = 0; t < TYPE_ORDER.length; t++) {
+        if (card.types && card.types[TYPE_ORDER[t]]) enabled.push(TYPE_ORDER[t]);
+      }
+      if (enabled.length > 0) {
+        var channels = Array.isArray(card.channels) ? card.channels : [];
+        if (channels.length === 0) errors.push("仓库 " + repo + "：至少选择一个通知渠道");
+        for (var c = 0; c < channels.length; c++) {
+          var ch = channels[c] || {};
+          if (CHANNEL_TYPES.indexOf(ch.type) === -1) {
+            errors.push("仓库 " + repo + "：第 " + (c + 1) + " 个渠道类型无效");
+          }
+          if (typeof ch.target !== "string" || ch.target.trim().length === 0) {
+            errors.push("仓库 " + repo + "：第 " + (c + 1) + " 个渠道的 target 不能为空");
+          }
+        }
+        if (card.mentionEnabled && (!Array.isArray(card.mentionSpecs) || card.mentionSpecs.length === 0)) {
+          errors.push("仓库 " + repo + "：开启了 @人 但还没有选择任何 @ 规格");
+        }
+      }
+    }
+    return errors;
+  }
+
+  function unknownMentionLogins(model) {
+    var missing = [];
+    var logins = model && model.mentions && typeof model.mentions === "object" ? model.mentions.logins : null;
+    var known = {};
+    if (logins && typeof logins === "object" && !Array.isArray(logins)) {
+      var keys = Object.keys(logins);
+      for (var k = 0; k < keys.length; k++) known[keys[k].toLowerCase()] = true;
+    }
+    var cards = model && Array.isArray(model.cards) ? model.cards : [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (!card || !card.mentionEnabled) continue;
+      var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
+      for (var s = 0; s < specs.length; s++) {
+        var spec = String(specs[s] || "").trim();
+        if (!spec) continue;
+        var lower = spec.toLowerCase();
+        if (MENTION_KEYWORDS.indexOf(lower) !== -1) continue;
+        if (!known[lower] && missing.indexOf(spec) === -1) missing.push(spec);
+      }
+    }
+    return missing;
+  }
+
+  function applyToAll(model, index) {
+    if (!model || !Array.isArray(model.cards)) return model;
+    var source = model.cards[index];
+    if (!source) return model;
+    for (var i = 0; i < model.cards.length; i++) {
+      if (i === index) continue;
+      var target = model.cards[i];
+      target.types = clone(source.types || {});
+      target.channels = clone(Array.isArray(source.channels) ? source.channels : []);
+      target.mentionEnabled = !!source.mentionEnabled;
+      target.mentionSpecs = clone(Array.isArray(source.mentionSpecs) ? source.mentionSpecs : []);
+    }
+    return model;
+  }
+
+  var api = {
+    TYPES: TYPES,
+    TYPE_ORDER: TYPE_ORDER,
+    MENTION_KEYWORDS: MENTION_KEYWORDS,
+    defaultCard: defaultCard,
+    routesToCards: routesToCards,
+    cardsToRoutes: cardsToRoutes,
+    validateCards: validateCards,
+    unknownMentionLogins: unknownMentionLogins,
+    applyToAll: applyToAll,
+  };
+
+  global.NotifyRouterConfigModel = api;
+})(typeof globalThis !== "undefined" ? globalThis : this);
+</script>
 <script>
 (function () {
   "use strict";
 
+  var Model = window.NotifyRouterConfigModel;
   var TOKEN_KEY = "nr_ui_token";
-  var state = { token: "", config: null, source: null, updatedAt: null };
 
-  var $ = function (id) { return document.getElementById(id); };
+  var state = {
+    token: "",
+    config: null,
+    source: null,
+    updatedAt: null,
+    model: null,
+    repos: [],
+    reposLoaded: false,
+    reposError: "",
+    chats: [],
+    chatsError: "",
+    githubStatus: null,
+    revisions: [],
+  };
+
+  function $(id) { return document.getElementById(id); }
+
   var tokenInput = $("token");
-  var editor = $("editor");
   var metaEl = $("meta");
-  var rulesEl = $("rules");
-  var revisionsEl = $("revisions");
   var authMsg = $("auth-msg");
+  var githubStatusEl = $("github-status");
+  var githubMsg = $("github-msg");
+  var reposEl = $("repos");
+  var repoSearch = $("repo-search");
+  var cardsEl = $("cards");
+  var cardMsg = $("card-msg");
+  var noteInput = $("note");
   var saveMsg = $("save-msg");
+  var advancedJson = $("advanced-json");
+  var jsonMsg = $("json-msg");
+  var revisionsEl = $("revisions");
   var revMsg = $("rev-msg");
 
   function setMsg(el, text, kind) {
@@ -162,20 +802,28 @@
     el.textContent = text || "";
   }
 
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   function loadToken() {
     try {
       var t = window.sessionStorage.getItem(TOKEN_KEY);
-      if (t) { state.token = t; tokenInput.value = t; }
+      if (t) {
+        state.token = t;
+        tokenInput.value = t;
+      }
     } catch (e) { /* sessionStorage unavailable */ }
   }
 
   function saveToken(t) {
     state.token = t;
     try { window.sessionStorage.setItem(TOKEN_KEY, t); } catch (e) { /* ignore */ }
-  }
-
-  function escapeHtml(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   function api(method, path, body) {
@@ -188,7 +836,11 @@
     return fetch(path, init).then(function (res) {
       return res.text().then(function (text) {
         var data = null;
-        try { data = text ? JSON.parse(text) : null; } catch (e) { data = { error: "bad_response", raw: text }; }
+        try {
+          data = text ? JSON.parse(text) : null;
+        } catch (e) {
+          data = { error: "bad_response", raw: text };
+        }
         return { status: res.status, data: data };
       });
     });
@@ -197,73 +849,428 @@
   function describeError(result) {
     if (!result || !result.data) return "请求失败（HTTP " + (result ? result.status : "?") + "）";
     if (result.data.error === "admin_token_not_configured") return "服务端未配置 ADMIN_TOKEN（503）";
-    if (result.data.error === "unauthorized") return "token 不对或未提供（401）";
+    if (result.data.error === "unauthorized") return "管理 token 不对或未提供（401）";
+    if (result.data.error === "invalid_github_token") {
+      return "GitHub token 无效" + (result.data.message ? "：" + result.data.message : "");
+    }
     if (result.data.message) return result.data.message;
     return result.data.error ? String(result.data.error) : "HTTP " + result.status;
   }
 
-  function listText(v) {
-    if (v === undefined || v === null) return "";
-    if (Array.isArray(v)) return v.join(", ");
-    return String(v);
-  }
-
-  function filtersText(filters) {
-    if (!filters) return "";
-    var parts = [];
-    var keys = ["conclusion", "branch", "draft", "reviewState", "changedLabel"];
-    for (var i = 0; i < keys.length; i++) {
-      var k = keys[i];
-      if (filters[k] !== undefined) {
-        var val = filters[k];
-        parts.push(k + "=" + (typeof val === "boolean" ? String(val) : listText(val)));
-      }
+  function closestData(el, attr) {
+    while (el && el.nodeType === 1) {
+      var value = el.getAttribute ? el.getAttribute(attr) : null;
+      if (value !== null) return { el: el, value: value };
+      el = el.parentElement;
     }
-    return parts.join("; ");
-  }
-
-  function renderRules(config) {
-    if (!config || !Array.isArray(config.routes)) {
-      rulesEl.innerHTML = '<span class="empty">配置里没有 routes 数组。</span>';
-      return;
-    }
-    if (config.routes.length === 0) {
-      rulesEl.innerHTML = '<span class="empty">当前没有任何规则。</span>';
-      return;
-    }
-    var html = "";
-    for (var i = 0; i < config.routes.length; i++) {
-      var r = config.routes[i] || {};
-      var m = r.match || {};
-      var title = r.name ? escapeHtml(r.name) : ("规则 #" + (i + 1));
-      var channels = Array.isArray(r.channels) ? r.channels.map(function (c) {
-        return escapeHtml((c && c.type) + ":" + (c && c.target));
-      }).join(", ") : "";
-      var f = filtersText(m.filters);
-      html += '<div class="rule">';
-      html += '<div class="rule-head">' + title + '</div>';
-      html += '<div class="rule-body">';
-      html += '<div class="kv"><span class="k">repo</span><span class="v"><code>' + escapeHtml(listText(m.repo)) + '</code></span></div>';
-      html += '<div class="kv"><span class="k">event</span><span class="v"><code>' + escapeHtml(listText(m.event)) + '</code></span></div>';
-      if (m.action !== undefined) {
-        html += '<div class="kv"><span class="k">action</span><span class="v"><code>' + escapeHtml(listText(m.action)) + '</code></span></div>';
-      }
-      if (f) {
-        html += '<div class="kv"><span class="k">filters</span><span class="v"><code>' + escapeHtml(f) + '</code></span></div>';
-      }
-      html += '<div class="kv"><span class="k">channels</span><span class="v"><code>' + channels + '</code></span></div>';
-      if (r.mention !== undefined) {
-        html += '<div class="kv"><span class="k">mention</span><span class="v"><code>' + escapeHtml(listText(r.mention)) + '</code></span></div>';
-      }
-      html += '</div></div>';
-    }
-    rulesEl.innerHTML = html;
+    return null;
   }
 
   function renderMeta(source, updatedAt) {
     var src = source === "d1" ? "D1（config 表）" : "secret 回落（ROUTES_JSON）";
     var when = updatedAt ? updatedAt : "—";
     metaEl.textContent = "配置来源：" + src + "　|　更新时间：" + when;
+  }
+
+  function renderGithubStatus() {
+    var status = state.githubStatus;
+    if (!status) {
+      githubStatusEl.className = "msg";
+      githubStatusEl.textContent = "";
+      return;
+    }
+    if (!status.configured) {
+      githubStatusEl.className = "msg";
+      githubStatusEl.textContent = "尚未配置 GitHub token。";
+      return;
+    }
+    if (status.valid) {
+      var scopes = Array.isArray(status.scopes) && status.scopes.length ? status.scopes.join(", ") : "（未返回）";
+      var countText = state.reposLoaded ? " · 可见 " + state.repos.length + " 个仓库" : "";
+      githubStatusEl.className = "msg ok";
+      githubStatusEl.textContent = "已连接 " + (status.login || "") + " · 权限 " + scopes + " · token 尾号 " + (status.last4 || "----") + countText;
+    } else {
+      githubStatusEl.className = "msg err";
+      githubStatusEl.textContent = "GitHub token 已失效（尾号 " + (status.last4 || "----") + "）：" + (status.message || "验证失败");
+    }
+  }
+
+  function renderRepoList() {
+    if (!state.model) {
+      reposEl.innerHTML = '<span class="empty">加载配置后查看仓库列表。</span>';
+      return;
+    }
+    if (!state.githubStatus || !state.githubStatus.configured) {
+      reposEl.innerHTML = '<span class="empty">先配置并验证 GitHub token，或直接加载已有配置后查看下方仓库卡片。</span>';
+      return;
+    }
+    if (!state.githubStatus.valid) {
+      reposEl.innerHTML = '<span class="empty">GitHub token 已失效，先重新保存有效的 token 才能拉取仓库列表。</span>';
+      return;
+    }
+    if (!state.reposLoaded) {
+      reposEl.innerHTML = '<span class="empty">正在加载仓库列表…</span>';
+      return;
+    }
+    if (state.reposError) {
+      reposEl.innerHTML = '<span class="msg err">仓库列表加载失败：' + escapeHtml(state.reposError) + "</span>";
+      return;
+    }
+    if (!state.repos.length) {
+      reposEl.innerHTML = '<span class="empty">没有可见的仓库。</span>';
+      return;
+    }
+    var cardRepos = {};
+    var cards = state.model.cards || [];
+    for (var c = 0; c < cards.length; c++) cardRepos[cards[c].repo] = true;
+    var q = String(repoSearch.value || "").trim().toLowerCase();
+    var html = '<div class="repo-list">';
+    var shown = 0;
+    for (var i = 0; i < state.repos.length; i++) {
+      var r = state.repos[i] || {};
+      var hay = (String(r.full_name || "") + " " + String(r.description || "")).toLowerCase();
+      if (q && hay.indexOf(q) === -1) continue;
+      shown += 1;
+      var checked = cardRepos[r.full_name] ? " checked" : "";
+      var badges = "";
+      if (r.private) badges += ' <span class="badge">private</span>';
+      if (r.archived) badges += ' <span class="badge warn">archived</span>';
+      var desc = r.description ? ' <span class="desc">' + escapeHtml(r.description) + "</span>" : "";
+      html += '<label class="repo-item"><input type="checkbox" data-repo-check="' + escapeHtml(r.full_name) + '"' + checked + "> <code>" + escapeHtml(r.full_name) + "</code>" + badges + desc + "</label>";
+    }
+    html += "</div>";
+    if (shown === 0) html += '<div class="empty" style="margin-top:6px;">没有匹配搜索的仓库。</div>';
+    reposEl.innerHTML = html;
+  }
+
+  function isKeyword(spec) {
+    return Model.MENTION_KEYWORDS.indexOf(String(spec || "").toLowerCase()) !== -1;
+  }
+
+  function hasKeyword(card, kw) {
+    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
+    for (var i = 0; i < specs.length; i++) {
+      if (String(specs[i]).toLowerCase() === kw) return true;
+    }
+    return false;
+  }
+
+  function currentKeywords(card) {
+    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
+    var out = [];
+    for (var i = 0; i < specs.length; i++) {
+      if (isKeyword(specs[i])) out.push(String(specs[i]).trim());
+    }
+    return out;
+  }
+
+  function fixedSpecs(card) {
+    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
+    var out = [];
+    for (var i = 0; i < specs.length; i++) {
+      if (!isKeyword(specs[i]) && String(specs[i]).trim()) out.push(String(specs[i]).trim());
+    }
+    return out;
+  }
+
+  function parseFixed(raw) {
+    var parts = String(raw || "").split(/[\s,，]+/);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (p && out.indexOf(p) === -1) out.push(p);
+    }
+    return out;
+  }
+
+  function setKeyword(card, kw, on) {
+    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs.slice() : [];
+    var lower = kw.toLowerCase();
+    specs = specs.filter(function (s) { return String(s).toLowerCase() !== lower; });
+    if (on) specs.push(kw);
+    var keywords = [];
+    var fixed = [];
+    for (var i = 0; i < specs.length; i++) {
+      if (isKeyword(specs[i])) keywords.push(String(specs[i]).trim());
+      else if (String(specs[i]).trim()) fixed.push(String(specs[i]).trim());
+    }
+    var order = ["author", "assignee", "reviewer", "actor"];
+    keywords.sort(function (a, b) {
+      return order.indexOf(a.toLowerCase()) - order.indexOf(b.toLowerCase());
+    });
+    card.mentionSpecs = keywords.concat(fixed);
+  }
+
+  function channelRowHtml(card, ci, ch) {
+    var type = ch && ch.type ? ch.type : "feishu";
+    var target = ch && typeof ch.target === "string" ? ch.target : "";
+    var typeOptions = "";
+    var channelTypes = ["feishu", "telegram", "webhook"];
+    for (var i = 0; i < channelTypes.length; i++) {
+      var t = channelTypes[i];
+      typeOptions += '<option value="' + t + '"' + (t === type ? " selected" : "") + ">" + t + "</option>";
+    }
+    var targetHtml;
+    if (type === "feishu") {
+      var chats = Array.isArray(state.chats) ? state.chats : [];
+      if (chats.length > 0) {
+        var found = false;
+        var opts = '<option value="">选择飞书群…</option>';
+        for (var j = 0; j < chats.length; j++) {
+          var chat = chats[j] || {};
+          var selected = chat.chat_id === target;
+          if (selected) found = true;
+          opts += '<option value="' + escapeHtml(chat.chat_id) + '"' + (selected ? " selected" : "") + ">"
+            + escapeHtml((chat.name || "(未命名)") + " · " + chat.chat_id) + "</option>";
+        }
+        if (target && !found) {
+          opts += '<option value="' + escapeHtml(target) + '" selected>' + escapeHtml(target + "（不在群列表中）") + "</option>";
+        }
+        targetHtml = '<select data-field="channel-target" data-channel-index="' + ci + '">' + opts + "</select>";
+      } else {
+        targetHtml = '<input type="text" data-field="channel-target" data-channel-index="' + ci + '" value="'
+          + escapeHtml(target) + '" placeholder="oc_…（飞书群列表不可用，可手填 chat_id）">';
+      }
+    } else if (type === "telegram") {
+      targetHtml = '<input type="text" data-field="channel-target" data-channel-index="' + ci + '" value="'
+        + escapeHtml(target) + '" placeholder="Telegram chat id（如 -100…）">';
+    } else {
+      targetHtml = '<input type="text" data-field="channel-target" data-channel-index="' + ci + '" value="'
+        + escapeHtml(target) + '" placeholder="https://example.com/hook">';
+    }
+    return '<div class="channel-row" data-channel-index="' + ci + '">'
+      + '<select data-field="channel-type" data-channel-index="' + ci + '">' + typeOptions + "</select>"
+      + targetHtml
+      + '<button type="button" class="secondary small danger" data-action="remove-channel" data-channel-index="' + ci + '">移除</button>'
+      + "</div>";
+  }
+
+  function renderCards() {
+    if (!state.model) {
+      cardsEl.innerHTML = '<span class="empty">加载配置后在这里编辑仓库卡片。</span>';
+      return;
+    }
+    var cards = state.model.cards || [];
+    if (!cards.length) {
+      cardsEl.innerHTML = '<span class="empty">还没有订阅的仓库。勾选上方仓库列表添加卡片。</span>';
+      return;
+    }
+    var html = "";
+    var mentionLabels = { author: "作者 author", assignee: "负责人 assignee", reviewer: "评审人 reviewer", actor: "操作者 actor" };
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i] || {};
+      var repo = card.repo || "";
+      html += '<details class="card repo-card" open data-card-index="' + i + '">';
+      html += '<summary><code>' + escapeHtml(repo) + "</code></summary>";
+      html += '<div class="card-body">';
+
+      html += '<div class="section-title">通知类型</div><div class="checks">';
+      for (var t = 0; t < Model.TYPE_ORDER.length; t++) {
+        var type = Model.TYPE_ORDER[t];
+        var checked = card.types && card.types[type] ? " checked" : "";
+        html += '<label><input type="checkbox" data-field="type" data-type="' + type + '"' + checked + "> "
+          + escapeHtml(Model.TYPES[type].label) + "</label>";
+      }
+      html += "</div>";
+
+      html += '<div class="section-title">通知渠道 <span class="muted">（可多个）</span></div><div class="channels">';
+      var channels = Array.isArray(card.channels) ? card.channels : [];
+      if (!channels.length) html += '<div class="empty">还没有渠道，请点「添加渠道」。</div>';
+      for (var ci = 0; ci < channels.length; ci++) {
+        html += channelRowHtml(card, ci, channels[ci]);
+      }
+      html += "</div>";
+      html += '<button type="button" class="secondary small" data-action="add-channel">添加渠道</button>';
+      if (state.chatsError) {
+        html += '<div class="msg err small">飞书群列表加载失败（' + escapeHtml(state.chatsError) + "），飞书 target 可手填 chat_id。</div>";
+      }
+
+      html += '<div class="section-title"><label><input type="checkbox" data-field="mention-toggle"'
+        + (card.mentionEnabled ? " checked" : "") + "> 是否需要 @人</label></div>";
+      if (card.mentionEnabled) {
+        html += '<div class="checks">';
+        var kws = ["author", "assignee", "reviewer", "actor"];
+        for (var k = 0; k < kws.length; k++) {
+          var kw = kws[k];
+          html += '<label><input type="checkbox" data-field="mention-keyword" data-spec="' + kw + '"'
+            + (hasKeyword(card, kw) ? " checked" : "") + "> " + mentionLabels[kw] + "</label>";
+        }
+        html += "</div>";
+        html += '<div class="row" style="margin-top:8px;"><input type="text" data-field="mention-fixed" value="'
+          + escapeHtml(fixedSpecs(card).join(" "))
+          + '" placeholder="指定 GitHub 登录名（空格/逗号分隔；须在 config.mentions.logins 里）"></div>';
+      }
+
+      if (Array.isArray(card.extraRoutes) && card.extraRoutes.length) {
+        html += '<div class="meta" style="margin-top:8px;">另有 ' + card.extraRoutes.length
+          + " 条高级规则（卡片未表达，保存时原样保留）。</div>";
+      }
+
+      html += '<div class="row card-actions">';
+      html += '<button type="button" data-action="apply-all">应用到全部</button>';
+      html += '<button type="button" class="secondary danger" data-action="remove-card">取消订阅（移出卡片）</button>';
+      html += "</div></div></details>";
+    }
+    cardsEl.innerHTML = html;
+  }
+
+  function renderAdvancedJson() {
+    advancedJson.value = state.config ? JSON.stringify(state.config, null, 2) : "";
+  }
+
+  function loadChats() {
+    api("GET", "/api/feishu/chats").then(function (res) {
+      if (res.status !== 200) {
+        state.chats = [];
+        state.chatsError = describeError(res);
+      } else {
+        state.chats = Array.isArray(res.data.chats) ? res.data.chats : [];
+        state.chatsError = res.data.error ? String(res.data.error) : "";
+      }
+      renderCards();
+    }).catch(function (err) {
+      state.chats = [];
+      state.chatsError = String(err);
+      renderCards();
+    });
+  }
+
+  function loadRepos() {
+    if (!state.githubStatus || !state.githubStatus.valid) {
+      renderRepoList();
+      return;
+    }
+    state.reposError = "";
+    state.reposLoaded = false;
+    renderRepoList();
+    api("GET", "/api/github/repos").then(function (res) {
+      if (res.status !== 200) {
+        state.repos = [];
+        state.reposLoaded = true;
+        state.reposError = describeError(res);
+      } else {
+        state.repos = Array.isArray(res.data.repos) ? res.data.repos : [];
+        state.reposLoaded = true;
+        state.reposError = "";
+      }
+      renderRepoList();
+      renderGithubStatus();
+    }).catch(function (err) {
+      state.repos = [];
+      state.reposLoaded = true;
+      state.reposError = String(err);
+      renderRepoList();
+      renderGithubStatus();
+    });
+  }
+
+  function refreshGithubStatus() {
+    api("GET", "/api/github/status").then(function (res) {
+      if (res.status !== 200) {
+        state.githubStatus = { configured: false, valid: false, message: describeError(res) };
+        state.repos = [];
+        state.reposLoaded = false;
+        renderGithubStatus();
+        renderRepoList();
+        return;
+      }
+      state.githubStatus = res.data;
+      renderGithubStatus();
+      if (res.data.configured && res.data.valid) loadRepos();
+      else {
+        state.repos = [];
+        state.reposLoaded = false;
+        renderRepoList();
+      }
+    }).catch(function (err) {
+      state.githubStatus = { configured: false, valid: false, message: String(err) };
+      renderGithubStatus();
+    });
+  }
+
+  function saveGithubToken() {
+    var input = $("github-token");
+    var token = input.value.trim();
+    if (!token) {
+      setMsg(githubMsg, "请输入 GitHub token。", "err");
+      return;
+    }
+    setMsg(githubMsg, "验证中…", "");
+    api("PUT", "/api/github/token", { token: token }).then(function (res) {
+      if (res.status !== 200) {
+        setMsg(githubMsg, "保存失败：" + describeError(res), "err");
+        return;
+      }
+      input.value = "";
+      state.githubStatus = {
+        configured: true,
+        valid: true,
+        login: res.data.login,
+        scopes: res.data.scopes,
+        last4: res.data.last4,
+      };
+      renderGithubStatus();
+      var orgs = Array.isArray(res.data.orgs) && res.data.orgs.length ? res.data.orgs.join(", ") : "无";
+      setMsg(githubMsg, "已验证并保存：连接 " + res.data.login + "（token 尾号 " + res.data.last4 + "，组织：" + orgs + "）。", "ok");
+      loadRepos();
+    }).catch(function (err) {
+      setMsg(githubMsg, "保存失败：" + String(err), "err");
+    });
+  }
+
+  function loadRevisions() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(revMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    api("GET", "/api/revisions?limit=20").then(function (res) {
+      if (res.status !== 200) {
+        setMsg(revMsg, "加载失败：" + describeError(res), "err");
+        return;
+      }
+      state.revisions = Array.isArray(res.data.revisions) ? res.data.revisions : [];
+      renderRevisions();
+      setMsg(revMsg, "", "");
+    }).catch(function (err) {
+      setMsg(revMsg, "加载失败：" + String(err), "err");
+    });
+  }
+
+  function renderRevisions() {
+    var list = state.revisions;
+    if (!Array.isArray(list) || list.length === 0) {
+      revisionsEl.innerHTML = '<span class="empty">还没有历史版本。</span>';
+      return;
+    }
+    var html = '<table><thead><tr><th>#</th><th>时间</th><th>规则数</th><th>说明</th></tr></thead><tbody>';
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i] || {};
+      html += '<tr class="rev-row" data-id="' + escapeHtml(r.id) + '">';
+      html += "<td>" + escapeHtml(r.id) + "</td>";
+      html += "<td>" + escapeHtml(r.created_at) + "</td>";
+      html += "<td>" + escapeHtml(r.routes) + "</td>";
+      html += "<td>" + (r.note ? escapeHtml(r.note) : '<span class="empty">—</span>') + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table>";
+    revisionsEl.innerHTML = html;
+  }
+
+  function loadRevision(id) {
+    setMsg(revMsg, "加载版本 #" + id + "…", "");
+    api("GET", "/api/revisions/" + encodeURIComponent(id)).then(function (res) {
+      if (res.status !== 200) {
+        setMsg(revMsg, "加载失败：" + describeError(res), "err");
+        return;
+      }
+      state.config = res.data.config;
+      state.model = Model.routesToCards(res.data.config);
+      renderCards();
+      renderRepoList();
+      renderAdvancedJson();
+      setMsg(revMsg, "已把版本 #" + res.data.id + " 回填到卡片与高级 JSON（尚未保存，点保存才生效）。", "ok");
+    }).catch(function (err) {
+      setMsg(revMsg, "加载失败：" + String(err), "err");
+    });
   }
 
   function loadConfig() {
@@ -279,28 +1286,45 @@
       state.config = res.data.config;
       state.source = res.data.source;
       state.updatedAt = res.data.updated_at;
+      state.model = Model.routesToCards(res.data.config);
       setMsg(authMsg, "加载成功。", "ok");
       renderMeta(res.data.source, res.data.updated_at);
-      renderRules(res.data.config);
-      editor.value = JSON.stringify(res.data.config, null, 2);
+      renderAdvancedJson();
+      renderCards();
+      renderRepoList();
+      loadRevisions();
+      refreshGithubStatus();
+      loadChats();
     }).catch(function (err) {
       setMsg(authMsg, "加载失败：" + String(err), "err");
     });
   }
 
-  function saveConfig() {
+  function saveCards() {
     var t = tokenInput.value.trim();
     if (!t) { setMsg(saveMsg, "请先输入管理 token。", "err"); return; }
     saveToken(t);
-    var parsed;
-    try {
-      parsed = JSON.parse(editor.value);
-    } catch (err) {
-      setMsg(saveMsg, "JSON 解析失败：" + err.message, "err");
+    if (!state.model) {
+      setMsg(saveMsg, "还没有加载配置。", "err");
       return;
     }
-    var body = { config: parsed };
-    var note = $("note").value.trim();
+    var errors = Model.validateCards(state.model);
+    if (errors.length) {
+      setMsg(saveMsg, "保存前检查失败：\n" + errors.join("\n"), "err");
+      return;
+    }
+    var missing = Model.unknownMentionLogins(state.model);
+    if (missing.length) {
+      setMsg(
+        saveMsg,
+        "以下指定的 GitHub 登录名不在 config.mentions.logins 里（请在高级 JSON 补充 mentions.logins）：\n" + missing.join(", "),
+        "err",
+      );
+      return;
+    }
+    var config = Model.cardsToRoutes(state.model);
+    var body = { config: config };
+    var note = noteInput.value.trim();
     if (note) body.note = note;
     setMsg(saveMsg, "保存中…", "");
     api("PUT", "/api/config", body).then(function (res) {
@@ -310,75 +1334,174 @@
       }
       setMsg(saveMsg, "保存成功，共 " + res.data.routes + " 条规则，更新时间 " + res.data.updated_at, "ok");
       loadConfig();
-      loadRevisions();
     }).catch(function (err) {
       setMsg(saveMsg, "保存失败：" + String(err), "err");
     });
   }
 
-  function renderRevisions(list) {
-    if (!Array.isArray(list) || list.length === 0) {
-      revisionsEl.innerHTML = '<span class="empty">还没有历史版本。</span>';
+  function saveAdvancedJson() {
+    var t = tokenInput.value.trim();
+    if (!t) { setMsg(jsonMsg, "请先输入管理 token。", "err"); return; }
+    saveToken(t);
+    var parsed;
+    try {
+      parsed = JSON.parse(advancedJson.value);
+    } catch (err) {
+      setMsg(jsonMsg, "JSON 解析失败：" + err.message, "err");
       return;
     }
-    var html = '<table><thead><tr><th>#</th><th>时间</th><th>规则数</th><th>说明</th></tr></thead><tbody>';
-    for (var i = 0; i < list.length; i++) {
-      var r = list[i];
-      html += '<tr class="rev-row" data-id="' + escapeHtml(r.id) + '">';
-      html += '<td>' + escapeHtml(r.id) + '</td>';
-      html += '<td>' + escapeHtml(r.created_at) + '</td>';
-      html += '<td>' + escapeHtml(r.routes) + '</td>';
-      html += '<td>' + (r.note ? escapeHtml(r.note) : '<span class="empty">—</span>') + '</td>';
-      html += '</tr>';
-    }
-    html += '</tbody></table>';
-    revisionsEl.innerHTML = html;
-    var rows = revisionsEl.querySelectorAll("tr.rev-row");
-    for (var j = 0; j < rows.length; j++) {
-      rows[j].addEventListener("click", function () {
-        var id = this.getAttribute("data-id");
-        loadRevision(id);
-      });
-    }
-  }
-
-  function loadRevisions() {
-    var t = tokenInput.value.trim();
-    if (!t) { setMsg(revMsg, "请先输入管理 token。", "err"); return; }
-    saveToken(t);
-    setMsg(revMsg, "加载中…", "");
-    api("GET", "/api/revisions?limit=20").then(function (res) {
+    var body = { config: parsed };
+    var note = noteInput.value.trim();
+    if (note) body.note = note;
+    setMsg(jsonMsg, "保存中…", "");
+    api("PUT", "/api/config", body).then(function (res) {
       if (res.status !== 200) {
-        setMsg(revMsg, "加载失败：" + describeError(res), "err");
+        setMsg(jsonMsg, "保存失败：" + describeError(res), "err");
         return;
       }
-      setMsg(revMsg, "", "");
-      renderRevisions(res.data.revisions);
+      setMsg(jsonMsg, "保存成功，共 " + res.data.routes + " 条规则，更新时间 " + res.data.updated_at, "ok");
+      loadConfig();
     }).catch(function (err) {
-      setMsg(revMsg, "加载失败：" + String(err), "err");
+      setMsg(jsonMsg, "保存失败：" + String(err), "err");
     });
   }
 
-  function loadRevision(id) {
-    setMsg(revMsg, "加载版本 #" + id + "…", "");
-    api("GET", "/api/revisions/" + encodeURIComponent(id)).then(function (res) {
-      if (res.status !== 200) {
-        setMsg(revMsg, "加载失败：" + describeError(res), "err");
-        return;
-      }
-      editor.value = JSON.stringify(res.data.config, null, 2);
-      setMsg(revMsg, "已把版本 #" + res.data.id + " 的配置填入编辑框（尚未保存，需要点「保存」才会生效）。", "ok");
-    }).catch(function (err) {
-      setMsg(revMsg, "加载失败：" + String(err), "err");
-    });
+  function addCard(repo) {
+    if (!state.model) return;
+    var cards = state.model.cards;
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].repo === repo) return;
+    }
+    cards.push(Model.defaultCard(repo));
+    renderCards();
+    renderRepoList();
+    setMsg(cardMsg, "已添加仓库 " + repo + " 的卡片（尚未保存）。", "ok");
   }
 
+  function removeCardByRepo(repo) {
+    if (!state.model) return;
+    state.model.cards = state.model.cards.filter(function (c) { return c.repo !== repo; });
+    renderCards();
+    renderRepoList();
+    setMsg(cardMsg, "已取消订阅 " + repo + "（尚未保存）。", "");
+  }
+
+  reposEl.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t || !t.getAttribute) return;
+    var repo = t.getAttribute("data-repo-check");
+    if (!repo) return;
+    if (t.checked) addCard(repo);
+    else removeCardByRepo(repo);
+  });
+
+  cardsEl.addEventListener("click", function (ev) {
+    var t = ev.target;
+    var actionInfo = closestData(t, "data-action");
+    if (!actionInfo) return;
+    var action = actionInfo.value;
+    var cardInfo = closestData(t, "data-card-index");
+    if (!cardInfo) return;
+    var index = Number(cardInfo.value);
+    if (!state.model || !state.model.cards[index]) return;
+    var card = state.model.cards[index];
+
+    if (action === "apply-all") {
+      Model.applyToAll(state.model, index);
+      renderCards();
+      setMsg(cardMsg, "已把该卡片的通知类型 / 通知渠道 / @人 设置应用到全部卡片（尚未保存）。", "ok");
+    } else if (action === "remove-card") {
+      state.model.cards.splice(index, 1);
+      renderCards();
+      renderRepoList();
+      setMsg(cardMsg, "已取消订阅 " + card.repo + "（尚未保存）。", "");
+    } else if (action === "add-channel") {
+      if (!Array.isArray(card.channels)) card.channels = [];
+      card.channels.push({ type: "feishu", target: "" });
+      renderCards();
+    } else if (action === "remove-channel") {
+      var ciInfo = closestData(t, "data-channel-index");
+      if (!ciInfo) return;
+      var ci = Number(ciInfo.value);
+      if (Array.isArray(card.channels) && ci >= 0 && ci < card.channels.length) {
+        card.channels.splice(ci, 1);
+        renderCards();
+      }
+    }
+  });
+
+  cardsEl.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t || !t.getAttribute) return;
+    var cardInfo = closestData(t, "data-card-index");
+    if (!cardInfo) return;
+    var card = state.model && state.model.cards[Number(cardInfo.value)];
+    if (!card) return;
+    var field = t.getAttribute("data-field");
+    if (field === "type") {
+      var type = t.getAttribute("data-type");
+      if (!card.types) card.types = {};
+      card.types[type] = !!t.checked;
+      renderCards();
+      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
+    } else if (field === "mention-toggle") {
+      card.mentionEnabled = !!t.checked;
+      renderCards();
+      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
+    } else if (field === "mention-keyword") {
+      setKeyword(card, t.getAttribute("data-spec"), !!t.checked);
+      renderCards();
+      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
+    } else if (field === "channel-type") {
+      var ci = Number(t.getAttribute("data-channel-index"));
+      if (!Array.isArray(card.channels) || !card.channels[ci]) return;
+      card.channels[ci].type = t.value;
+      card.channels[ci].target = "";
+      renderCards();
+      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
+    } else if (field === "channel-target") {
+      var cj = Number(t.getAttribute("data-channel-index"));
+      if (!Array.isArray(card.channels) || !card.channels[cj]) return;
+      card.channels[cj].target = String(t.value || "");
+      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
+    }
+  });
+
+  cardsEl.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (!t || !t.getAttribute) return;
+    var field = t.getAttribute("data-field");
+    if (!field) return;
+    var cardInfo = closestData(t, "data-card-index");
+    if (!cardInfo) return;
+    var card = state.model && state.model.cards[Number(cardInfo.value)];
+    if (!card) return;
+    if (field === "channel-target") {
+      var ci = Number(t.getAttribute("data-channel-index"));
+      if (Array.isArray(card.channels) && card.channels[ci]) {
+        card.channels[ci].target = String(t.value || "");
+      }
+    } else if (field === "mention-fixed") {
+      card.mentionSpecs = currentKeywords(card).concat(parseFixed(t.value));
+    }
+  });
+
+  revisionsEl.addEventListener("click", function (ev) {
+    var info = closestData(ev.target, "data-id");
+    if (!info) return;
+    loadRevision(info.value);
+  });
+
+  repoSearch.addEventListener("input", renderRepoList);
   $("btn-load").addEventListener("click", loadConfig);
-  $("btn-reload").addEventListener("click", loadConfig);
-  $("btn-save").addEventListener("click", saveConfig);
+  $("btn-save-github").addEventListener("click", saveGithubToken);
+  $("btn-save-cards").addEventListener("click", saveCards);
+  $("btn-save-json").addEventListener("click", saveAdvancedJson);
+  $("btn-reload-json").addEventListener("click", loadConfig);
   $("btn-revisions").addEventListener("click", loadRevisions);
 
   loadToken();
+  if (state.token) loadConfig();
 })();
 </script>
 </body>
