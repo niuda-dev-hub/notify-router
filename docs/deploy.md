@@ -50,6 +50,7 @@ npx wrangler d1 migrations apply notify-router --remote
 - `0001_init.sql` → `deliveries`、`outbox`（含两个索引）
 - `0002_thread_anchors.sql` → `thread_anchors`（飞书话题锚定）
 - `0003_config.sql` → `config`（单行，当前生效配置）、`config_revisions`（版本历史）
+- `0004_settings.sql` → `settings`（键值设置表，存 GitHub token 等管理配置）
 
 `--remote` 是操作线上 D1；本地开发用 `--local`。
 
@@ -161,7 +162,7 @@ curl -sS "$HOST/api/config" -H "Authorization: Bearer $ADMIN_TOKEN"
 # source 应为 "d1"
 ```
 
-也可以直接打开管理页 `$HOST/`（填同一个 token），在页面里加载、编辑 JSON、保存、看历史版本。
+也可以直接打开管理页 `$HOST/`（填同一个 token），在页面里加载配置、用仓库卡片编辑订阅（先在「GitHub 接入」配好 GitHub token）、保存、看历史版本；卡片表达不了的特殊规则会保留为高级规则，高级模式里仍有整份 JSON。GitHub token 只存 D1 `settings` 表，不是 Worker secret。
 
 ### 3.5 设置 `OUTBOX_MAX_ATTEMPTS`（可选 var）
 
@@ -238,7 +239,7 @@ GitHub 保存后立刻发一个 `ping`，Worker 回 `200 {"status":"pong"}`（`p
 
 ### 6.0 管理页
 
-打开 `https://<host>/` 应看到中文管理页；填 `ADMIN_TOKEN` 后点「加载配置」应显示当前规则摘要（刚部署、D1 还没导配置时来源显示 `secret 回落（ROUTES_JSON）`，按 [3.4](#34-把现有-routes_json-导进-d1) 导入后显示 D1）。
+打开 `https://<host>/` 应看到中文管理页；填 `ADMIN_TOKEN` 后点「加载配置」应显示配置来源与仓库卡片（刚部署、D1 还没导配置时来源显示 `secret 回落（ROUTES_JSON）`，按 [3.4](#34-把现有-routes_json-导进-d1) 导入后显示 D1）。在「GitHub 接入」填 GitHub token 点「保存并验证」应显示已连接 `<login>`、权限和仓库数；折叠的「高级模式」仍有整份 JSON 与历史版本。
 
 ### 6.1 健康检查
 
@@ -328,7 +329,7 @@ npx wrangler d1 migrations apply notify-router --remote   # 有新迁移才会�
 npx wrangler deploy
 ```
 
-`npm ci` 按 `package-lock.json` 装依赖。迁移是追加式的（`0001` → `0002` → `0003`），重复执行 `migrations apply` 只会应用还没应用过的文件。
+`npm ci` 按 `package-lock.json` 装依赖。迁移是追加式的（`0001` → `0002` → `0003` → `0004`），重复执行 `migrations apply` 只会应用还没应用过的文件。
 
 ### 7.2 查看与回滚
 

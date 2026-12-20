@@ -475,6 +475,10 @@ normally under `workflow_run:<conclusion>`.)
 | `PUT` | `/api/config` | body `{"config":{…},"note":"optional"}`; `200 {"ok":true,"updated_at":"…","routes":<count>}`; invalid → `400 {"error":"invalid_config","message":"…"}`; bad body → `400 {"error":"invalid_body"}` |
 | `GET` | `/api/revisions?limit=20` | `200 {"revisions":[{"id","created_at","note","routes"}]}`, newest first; `limit` defaults to 20, max 100, invalid → `400 {"error":"invalid_limit"}` |
 | `GET` | `/api/revisions/{id}` | `200 {"id","created_at","note","config":{…}}`; missing → `404 {"error":"not_found"}` |
+| `PUT` | `/api/github/token` | body `{"token":"…"}`; validates with GitHub `/user` + `/user/repos?per_page=1` + `/user/orgs`: `200 {"ok":true,"login":"…","scopes":[…],"orgs":[…],"last4":"…"}` and stores the token in D1 `settings` (`github_token`); `400 {"error":"invalid_github_token","message":"…"}` (nothing stored); bad body → `400 {"error":"invalid_body"}` |
+| `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?"}`; when configured, re-checks GitHub `GET /user` in real time |
+| `GET` | `/api/github/repos` | uses the stored token on `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member` (max 3 pages), dedupes and sorts by `full_name` → `200 {"repos":[{"full_name","private","archived","description"}]}`; no token → `400 {"error":"github_token_not_configured"}` |
+| `GET` | `/api/feishu/chats` | exchanges `FEISHU_APP_ID` / `FEISHU_APP_SECRET` for a tenant token and calls `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`; failure or missing credentials → `200 {"chats":[],"error":"…"}` (the page falls back to typing a target) |
 | `GET` | `/` | Admin page (Workers static assets, see 6.2) |
 | anything else | any | `404 {"error":"not_found"}` (`/gh`, `/health` and `/api/*` are handled by the Worker; everything else goes to `ASSETS`; without an `ASSETS` binding it is 404) |
 
@@ -497,6 +501,7 @@ compare (`timingSafeEqual` in `src/signature.ts`).
 - `ADMIN_TOKEN` unset → every `/api/*` returns `503 {"error":"admin_token_not_configured"}`.
 - Missing header / not `Bearer …` / wrong token → `401 {"error":"unauthorized"}`.
 - Unknown `/api/*` path or method → `404 {"error":"not_found"}`.
+- The new GitHub / Feishu endpoints use the same `ADMIN_TOKEN` auth; **no response or log ever contains the plaintext GitHub token** (only `last4`; a token echoed by an upstream error message is replaced with `***`).
 
 `PUT /api/config`:
 
@@ -515,19 +520,66 @@ compare (`timingSafeEqual` in `src/signature.ts`).
 means the `config` table (`updated_at` is that row's timestamp), `secret` means
 D1 has no config yet and `ROUTES_JSON` is used (`updated_at` is `null`).
 
+`PUT /api/github/token`:
+
+- Body `{"token":"…"}`. Validates by calling GitHub `GET /user` (reads `login`
+  and the `x-oauth-scopes` header), `GET /user/repos?per_page=1` and
+  `GET /user/orgs`. Success → stores the token in D1 `settings` (`key = github_token`)
+  and returns `200 {"ok":true,"login":"…","scopes":[…],"orgs":[…],"last4":"…"}`.
+- GitHub 401/403 → `400 {"error":"invalid_github_token","message":"<GitHub message>"}`
+  and **nothing is stored**; other GitHub failures → `502 {"error":"github_unavailable","message":"…"}`.
+- Bad JSON / non-object body / missing or non-string `token` → `400 {"error":"invalid_body"}`;
+  blank token → `400 {"error":"invalid_github_token","message":"token is required"}`.
+
+`GET /api/github/status`: no stored token → `{"configured":false,"valid":false}`;
+otherwise re-checks GitHub `GET /user` live: valid →
+`{"configured":true,"valid":true,"login":"…","scopes":[…],"last4":"…"}`, revoked/expired
+→ `{"configured":true,"valid":false,"last4":"…","message":"…"}` (still HTTP 200).
+
+`GET /api/github/repos`: uses the stored token on
+`/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member`
+(up to 3 pages), dedupes and sorts by `full_name`, returns
+`{"repos":[{"full_name","private","archived","description"}]}`; no token →
+`400 {"error":"github_token_not_configured"}`.
+
+`GET /api/feishu/chats`: exchanges `FEISHU_APP_ID` / `FEISHU_APP_SECRET` for a
+tenant token and calls `/open-apis/im/v1/chats?page_size=100`, returning
+`200 {"chats":[{"chat_id","name"}]}`; missing credentials or a Feishu failure →
+`200 {"chats":[],"error":"…"}` (the page falls back to typing a target; no 500).
+
 ### 6.2 Admin page (`/`)
 
 `/` is served from `web/index.html` (single file, inline CSS/JS, no external
-CDN, works offline, Chinese UI):
+CDN or external resources, works offline, Chinese UI):
 
-1. Enter the admin token (kept in `sessionStorage` only; retype after reopening).
-2. "加载配置" → `GET /api/config`, shows the source and updated time.
-3. Rule summary list: `name`, `repo`, `event`, `action`, `filters`, `channels`
-   (type + target), `mention` for each rule.
-4. Whole-config JSON editor + "保存" → `PUT /api/config`; on 400 the raw
-   `message` is displayed; on success the summary refreshes.
-5. Revision list → clicking one calls `GET /api/revisions/{id}` and fills its
-   `config` into the editor (fill only, never auto-saves).
+1. Enter the admin token (kept in `sessionStorage` only; retype after reopening)
+   and click "加载配置" → `GET /api/config`, showing the source and updated time.
+2. "GitHub 接入" card: enter a GitHub token and click "保存并验证" →
+   `PUT /api/github/token`; when configured, `GET /api/github/status` shows
+   "已连接 `<login>` · 权限 `<scopes>` · 可见 N 个仓库", invalid tokens turn red.
+3. Repository list from `GET /api/github/repos` (with search); tick repositories
+   to subscribe → one card per repository is created.
+4. Repository card (one per repo, expandable): **notification types** (PR / Issue /
+   CI failure / Release checkboxes), **channels** (multiple: Feishu dropdown from
+   `GET /api/feishu/chats`, or type a chat_id if the list is unavailable; Telegram
+   chat id; webhook URL), **@ mentions** (toggle + `author` / `assignee` /
+   `reviewer` / fixed GitHub logins; fixed logins must already exist in
+   `config.mentions.logins`, otherwise saving warns), "应用到全部" (copies this
+   card's types / channels / mentions to all other cards in page state only),
+   and "取消订阅（移出卡片）" (remove card).
+5. "保存卡片配置" turns card state into `routes` and calls `PUT /api/config`
+   (still server-validated, revisioned, `updated_at`).
+6. Collapsible "高级模式" keeps the whole-config JSON editor
+   (`mentions.logins` / `mentions.default` are still edited here) with
+   "按 JSON 保存"; clicking a revision loads `GET /api/revisions/{id}` back
+   into cards and the advanced JSON (fill only, never auto-saves).
+
+Backward compatibility: loading the existing config and saving without edits is
+semantically equivalent. Recognisable rules fold into cards; rules cards cannot
+express (e.g. `hive-erp` `ready_for_review` → a specific login) are kept
+verbatim as per-card advanced rules, and card-generated PR action sets exclude
+actions already covered by those preserved rules so the same event is not sent
+twice.
 
 `wrangler.toml`'s `[assets]` binds `./web` as `ASSETS` and deliberately does
 **not** set `not_found_handling` (SPA fallback would turn `/gh` 404s into
@@ -610,6 +662,12 @@ line; a failed send (non-2xx or `ok !== true`) throws so the outbox retries.
   `updated_at` (ISO timestamp). The effective config.
 - `config_revisions`: `id` (autoincrement PK), `json`, `note` (nullable),
   `created_at`. One row appended per save; newest first (`ORDER BY id DESC`).
+
+`migrations/0004_settings.sql`:
+
+- `settings`: key-value table with `key` (TEXT primary key), `value` and
+  `updated_at` (ISO timestamp). Currently holds `github_token` (GitHub access
+  token; responses only expose `last4`, never the plaintext token).
 
 Read order (`loadConfig`): D1 `config` has a row → use it (`source = "d1"`);
 no row → fall back to `env.ROUTES_JSON` (`source = "secret"`); neither →

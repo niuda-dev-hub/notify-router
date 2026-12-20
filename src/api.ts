@@ -14,6 +14,16 @@ import {
   loadConfig,
   type ConfigRevisionRow,
 } from "./config-store";
+import { getSetting, setSetting, GITHUB_TOKEN_KEY } from "./settings";
+import {
+  GithubAuthError,
+  checkGithubToken,
+  fetchGithubRepos,
+  maskLast4,
+  redactToken,
+  validateGithubToken,
+} from "./github";
+import { getTenantToken } from "./channels/feishu";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -133,6 +143,117 @@ async function getRevision(idRaw: string, env: Env): Promise<Response> {
   return json({ id: Number(row.id), created_at: row.created_at, note: row.note, config });
 }
 
+async function putGithubToken(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.text());
+  } catch {
+    return json({ error: "invalid_body" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json({ error: "invalid_body" }, 400);
+  }
+  const raw = (body as Record<string, unknown>).token;
+  if (typeof raw !== "string") {
+    return json({ error: "invalid_body" }, 400);
+  }
+  if (raw.trim().length === 0) {
+    return json({ error: "invalid_github_token", message: "token is required" }, 400);
+  }
+  const token = raw.trim();
+  try {
+    const info = await validateGithubToken(token);
+    await setSetting(env, GITHUB_TOKEN_KEY, token);
+    return json(
+      { ok: true, login: info.login, scopes: info.scopes, orgs: info.orgs, last4: maskLast4(token) },
+      200,
+    );
+  } catch (err) {
+    if (err instanceof GithubAuthError) {
+      return json({ error: "invalid_github_token", message: redactToken(err.message, token) }, 400);
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ error: "github_unavailable", message: redactToken(message, token) }, 502);
+  }
+}
+
+async function getGithubStatus(env: Env): Promise<Response> {
+  const token = await getSetting(env, GITHUB_TOKEN_KEY);
+  if (!token) return json({ configured: false, valid: false }, 200);
+  const last4 = maskLast4(token);
+  try {
+    const info = await checkGithubToken(token);
+    return json(
+      { configured: true, valid: true, login: info.login, scopes: info.scopes, last4 },
+      200,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ configured: true, valid: false, last4, message: redactToken(message, token) }, 200);
+  }
+}
+
+async function getGithubRepos(env: Env): Promise<Response> {
+  const token = await getSetting(env, GITHUB_TOKEN_KEY);
+  if (!token) return json({ error: "github_token_not_configured" }, 400);
+  try {
+    const repos = await fetchGithubRepos(token);
+    return json({ repos }, 200);
+  } catch (err) {
+    if (err instanceof GithubAuthError) {
+      return json({ error: "invalid_github_token", message: redactToken(err.message, token) }, 400);
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ error: "github_unavailable", message: redactToken(message, token) }, 502);
+  }
+}
+
+async function getFeishuChats(env: Env): Promise<Response> {
+  const appId = env.FEISHU_APP_ID;
+  const appSecret = env.FEISHU_APP_SECRET;
+  if (!appId || !appSecret) {
+    return json({ chats: [], error: "feishu_app_not_configured" }, 200);
+  }
+  try {
+    const token = await getTenantToken(appId, appSecret);
+    const res = await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=100", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    let data: any;
+    try {
+      data = await res.json();
+    } catch {
+      return json(
+        { chats: [], error: `feishu chats request failed: HTTP ${res.status} (non-JSON response)` },
+        200,
+      );
+    }
+    if (!res.ok || data?.code !== 0) {
+      return json(
+        {
+          chats: [],
+          error: `feishu chats error: HTTP ${res.status} code=${data?.code ?? "?"} msg=${data?.msg ?? "?"}`,
+        },
+        200,
+      );
+    }
+    const items = Array.isArray(data?.data?.items) ? data.data.items : [];
+    const chats: Array<{ chat_id: string; name: string }> = [];
+    for (const item of items) {
+      if (!item || typeof item.chat_id !== "string" || !item.chat_id.trim()) continue;
+      chats.push({
+        chat_id: item.chat_id,
+        name: typeof item.name === "string" ? item.name : "",
+      });
+    }
+    return json({ chats }, 200);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ chats: [], error: message }, 200);
+  }
+}
+
 /** Dispatch `/api/*`. Caller guarantees the pathname starts with `/api/`. */
 export async function handleApi(request: Request, env: Env): Promise<Response> {
   const denied = checkAuth(request, env);
@@ -145,6 +266,22 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
   if (path === "/api/config") {
     if (method === "GET") return getConfig(env);
     if (method === "PUT") return putConfig(request, env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/github/token") {
+    if (method === "PUT") return putGithubToken(request, env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/github/status") {
+    if (method === "GET") return getGithubStatus(env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/github/repos") {
+    if (method === "GET") return getGithubRepos(env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/feishu/chats") {
+    if (method === "GET") return getFeishuChats(env);
     return json({ error: "not_found" }, 404);
   }
   if (path === "/api/revisions") {

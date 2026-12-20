@@ -52,10 +52,15 @@ and audit, `outbox` for retries) instead of relying on GitHub. Deliberately
   `config_revisions`. The `ROUTES_JSON` secret is only a fallback used when D1
   has no config yet; `routes.example.json` is a template with fake ids and is
   never loaded at runtime.
-- **Admin API + admin page**: `/api/config` (GET/PUT), `/api/revisions` and
-  `/api/revisions/{id}` guarded by `Authorization: Bearer <ADMIN_TOKEN>`; `/`
-  is a Chinese-language admin page served from Workers static assets — view the
-  rule summary, edit the whole JSON, browse revisions.
+- **Admin API + admin page**: `/api/config` (GET/PUT), `/api/revisions`,
+  `/api/revisions/{id}`, `/api/github/token`, `/api/github/status`,
+  `/api/github/repos` and `/api/feishu/chats` guarded by
+  `Authorization: Bearer <ADMIN_TOKEN>`; `/` is a Chinese-language admin page
+  served from Workers static assets — connect a GitHub token, pick repositories,
+  edit one card per repository (notification types / channels / @ mentions plus
+  "apply to all") and save; the whole JSON editor and revision history stay
+  collapsed below. The GitHub token lives only in the D1 `settings` table and
+  responses expose only its `last4`.
 - **Strict validation**: unknown filter keys, empty arrays, blank strings and
   filters that can never match are rejected with the field path (D1, secret and
   API share one validator) — an invalid filter can never silently widen a rule
@@ -124,7 +129,7 @@ npm install
 # 1. Create the D1 database and paste the printed database_id into wrangler.toml
 npx wrangler d1 create notify-router
 
-# 2. Apply the schema (deliveries + outbox + thread_anchors + config / config_revisions)
+# 2. Apply the schema (deliveries + outbox + thread_anchors + config / config_revisions + settings)
 npx wrangler d1 migrations apply notify-router --remote
 
 # 3. Secrets
@@ -172,8 +177,9 @@ the HTTP API and D1 tables see **[docs/usage.en.md](docs/usage.en.md)**.
 
 ## Non-goals (v1)
 
-- No per-field form-based rule editor (the admin page offers whole-JSON editing
-  plus a rule summary).
+- No per-field rule form editor, and no web UI for `mentions.logins` / global
+  `mentions` (still edited in the advanced JSON); the admin page offers
+  repo-card subscription editing plus a collapsed whole-JSON editor.
 - No MCP server.
 - No KV, no Cloudflare Queues, no Durable Objects.
 - No sources other than GitHub webhooks.
