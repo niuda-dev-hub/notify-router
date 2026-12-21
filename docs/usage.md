@@ -174,7 +174,7 @@ cron scheduled()（*/5 * * * *）
 }
 ```
 
-`ready_for_review` 会开一个新话题（见第 5 节）；`opened` 走常规话题锚定。
+`ready_for_review` 标 `needsAction`，落进该 PR 自己的话题（见第 5 节）；`opened` 同样按单号锚定。
 
 ### 3.2 CI 失败（workflow_run）
 
