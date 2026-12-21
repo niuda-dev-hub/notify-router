@@ -132,6 +132,8 @@ cron scheduled()（*/5 * * * *）
 - 只有 `action` 是 `labeled` 或 `unlabeled` 才会匹配；`opened`、`closed` 等即使载荷里带 `label` 或 `issue.labels` 也不命中。
 - `unlabeled` **只有规则在 `match.action` 里显式列出 `unlabeled` 时才匹配**；只写 `["labeled"]` 的规则不会被取消标签触发。没写 `action` 时，`labeled` 可以命中、`unlabeled` 不命中。
 
+标签条件统一写 `filters.changedLabel`（配合 `issues` / `pull_request` 的 `labeled` / `unlabeled` 动作）；`label` 事件本身是标签定义变更，不用于路由。
+
 ### 2.4 严格校验与报错
 
 `parseConfigObject(value)`（D1 行、管理 API 的 `PUT /api/config` 用）对任何非法输入都抛 `Error("invalid config: …")`；`parseConfig(raw)`（`ROUTES_JSON` secret）把前缀换成 `invalid ROUTES_JSON: `。两者消息里都带字段路径：
@@ -397,7 +399,9 @@ cron scheduled()（*/5 * * * *）
 | `GET` | `/api/github/status` | `200 {"configured":true\|false,"valid":true\|false,"login?","scopes?","last4?","message?","webhook_secret_configured?":true,"webhook_secret_last4?":"…"}`；已配置时实时调 GitHub `GET /user` 复验；D1 存了 `github_webhook_secret` 时附带 `webhook_secret_configured:true` 与尾号（没存则不带这两个字段，env 回落不暴露） |
 | `PUT` | `/api/github/webhook-secret` | body `{"secret":"…"}`；长度须 ≥16（去首尾空白后），成功存 D1 `settings`（`github_webhook_secret`）并回 `200 {"ok":true,"secret_last4":"…"}`；太短/缺失 → `400 {"error":"invalid_webhook_secret","message":"…"}`（不落库）；body 不对 `400 {"error":"invalid_body"}` |
 | `GET` | `/api/github/repos` | 用存好的 token 拉 `/user/repos?per_page=100&sort=full_name&affiliation=owner,collaborator,organization_member`（最多 3 页），按 `full_name` 去重排序 → `200 {"repos":[{"full_name","private","archived","description"}]}`；未配置 token `400 {"error":"github_token_not_configured"}` |
+| `GET` | `/api/github/labels?repo=owner/name` | `repo` 必须匹配 `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` 且不含 `..`，否则 `400 {"error":"invalid_repo"}`；用 D1 存的 token 调 `GET /repos/{repo}/labels?per_page=100` → `200 {"repo":"owner/name","labels":["bug","ready"]}`（去重排序）；未配 token `400 {"error":"github_token_not_configured"}`；401/403 → `400 {"error":"invalid_github_token","message":"…"}`；其它失败 → `502 {"error":"github_unavailable","message":"…"}`（message 里的 token 已打码） |
 | `GET` | `/api/feishu/chats` | 凭据来源 **D1 settings（`feishu_app_id` / `feishu_app_secret`）→ env（`FEISHU_APP_ID` / `FEISHU_APP_SECRET`）**；换 tenant token 调 `/open-apis/im/v1/chats?page_size=100` → `200 {"chats":[{"chat_id","name"}]}`；失败或未配凭据 `200 {"chats":[],"error":"…"}`（页面回退手填 target） |
+| `GET` | `/api/feishu/roster` | 凭据来源同 `/api/feishu/chats`；`/open-apis/im/v1/chats`、每群 `/members/bots` 与 `/members?member_id_type=open_id` 都按 `page_size=100` + `page_token` 分页 → `200 {"chats":[{"chat_id","name","bots":[{"open_id","name"}],"members":[{"open_id","name"}]}],"people":[{"open_id","name","kind":"bot"\|"user","chats":["oc_…"]}],"errors":[{"chat_id","message"}]}`；`people` 按 `open_id` 去重（多群合并 `chats`，`kind` bot 优先）；单群/单接口失败记进 `errors` 继续；未配凭据 `200 {"chats":[],"people":[],"errors":[],"error":"feishu_app_not_configured"}` |
 | `PUT` | `/api/feishu/credentials` | body `{"app_id":"cli_…","app_secret":"…"}`；用提交的凭据实时换 tenant token（不命中旧缓存）并调 `GET /open-apis/im/v1/chats?page_size=1` 验证，成功写 D1 `settings`（`feishu_app_id` / `feishu_app_secret`）→ `200 {"ok":true,"app_id":"cli_…","secret_last4":"…"}`；缺字段/空串/验证失败 → `400 {"error":"invalid_feishu_credentials","message":"…"}`（不落库）；body 不对 `400 {"error":"invalid_body"}` |
 | `GET` | `/api/feishu/status` | 未配 `200 {"configured":false,"valid":false}`；已配（D1 或 env 回落）实时验一次 tenant token：有效 `{"configured":true,"valid":true,"app_id":"cli_…","secret_last4":"…"}`，失效 `{"configured":true,"valid":false,"app_id":"cli_…","secret_last4":"…","message":"…"}` |
 | `GET` | `/` | 管理页（Workers 静态资源，见 6.2） |
@@ -451,6 +455,10 @@ cron scheduled()（*/5 * * * *）
 
 `GET /api/feishu/status`：凭据来源同 `chats`（D1 → env）。未配 → `{"configured":false,"valid":false}`；已配则实时调一次 tenant token：有效 → `{"configured":true,"valid":true,"app_id":"cli_…","secret_last4":"…"}`，失效 → `{"configured":true,"valid":false,"app_id":"cli_…","secret_last4":"…","message":"…"}`（仍 200；失效时同时清掉该 appId 的 token 缓存）。
 
+`GET /api/github/labels?repo=owner/name`：`repo` 必须是 `owner/name`（只允许字母数字 `_ . -`，且不允许 `..`），否则 `400 {"error":"invalid_repo"}`，不调 GitHub；token 取法同 `/api/github/repos`（D1 `github_token`），没配 → `400 {"error":"github_token_not_configured"}`；调 `GET /repos/{repo}/labels?per_page=100`，回 `200 {"repo","labels":[...]}`（名称去重、按字典序排序）；GitHub 401/403 → `400 {"error":"invalid_github_token","message":"…"}`，其它失败 → `502 {"error":"github_unavailable","message":"…"}`（message 过 `redactToken`，不含明文 token）。
+
+`GET /api/feishu/roster`：凭据来源同 `chats`（D1 settings → env）。未配 → `200 {"chats":[],"people":[],"errors":[],"error":"feishu_app_not_configured"}`；成功换 tenant token 后分页列群（`/open-apis/im/v1/chats?page_size=100`，按 `has_more` + `page_token` 翻页），每群再分页拉机器人（`/im/v1/chats/{chat_id}/members/bots?page_size=100` → `bots: [{open_id: bot_id, name: bot_name}]`）与成员（`/im/v1/chats/{chat_id}/members?member_id_type=open_id&page_size=100` → `members: [{open_id: member_id, name}]`）。响应 `chats` 逐群给出 `{chat_id, name, bots, members}`，`people` 按 `open_id` 去重并合并 `chats`（`kind` 为 `bot` 或 `user`，同 open_id 既是机器人又是人时按 bot），单群或单接口失败把 `{chat_id, message}` 记进 `errors` 并继续其它群，整体仍 200；token 或列群失败 → `200 {chats:[], people:[], errors:[], error:"…"}`。
+
 `PUT /api/github/webhook-secret`：body `{"secret":"…"}`。
 
 - 去首尾空白后长度 < 16（含缺字段）→ `400 {"error":"invalid_webhook_secret","message":"…"}`，不落库。
@@ -463,15 +471,15 @@ cron scheduled()（*/5 * * * *）
 
 `/` 由 `web/index.html` 提供（单文件、内联 CSS/JS、无外部 CDN / 外链依赖，离线可用，中文界面）：
 
-1. 填管理 token（只存 `sessionStorage`，页面重开要重填），点「加载配置」→ `GET /api/config`，显示来源与更新时间；同时自动调 `GET /api/github/status`、`GET /api/feishu/status` 与 `GET /api/feishu/chats`。
+1. 填管理 token（只存 `sessionStorage`，页面重开要重填），点「加载配置」→ `GET /api/config`，显示来源与更新时间；同时自动调 `GET /api/github/status`、`GET /api/feishu/status`、`GET /api/feishu/chats` 与 `GET /api/feishu/roster`。
 2. 「GitHub 接入」卡片：填 GitHub token 点「保存并验证」→ `PUT /api/github/token`；已配置时自动 `GET /api/github/status` 显示「已连接 `<login>` · 权限 `<scopes>` · 可见 N 个仓库」，失效标红。卡片里的「Webhook」小区：只读的 Payload URL（`location.origin + "/gh"`，带「复制」）、Webhook Secret 密码框 +「生成」（`crypto.getRandomValues` 生成 32 字节 hex）+「保存」（`PUT /api/github/webhook-secret`），已配置时状态行显示「Webhook Secret 已配置 · 尾号 xxxx」并提示 GitHub 仓库 Settings → Webhooks 的 Secret 填同一个值。
-3. 「飞书接入」卡片：App ID 输入框、App Secret 密码框、「保存并验证」→ `PUT /api/feishu/credentials`；状态行显示「已连接 `<app_id>` · secret 尾号 xxxx」/ 未配置 / 失效标红；保存成功后自动重拉 `GET /api/feishu/chats` 刷新群下拉。
-4. 仓库列表：`GET /api/github/repos` 展示（带搜索框），勾选要订阅的仓库 → 生成对应仓库卡片。
-5. 仓库卡片（每仓一张，可展开）：**通知类型**（PR / Issue / CI 失败 / Release 四种复选）、**通知渠道**（可多个：新增渠道只提供 feishu，下拉选 `GET /api/feishu/chats` 的群，列表不可用时手填 chat_id；已有配置里的 telegram / webhook 渠道照原样显示并保留，不会丢失或改写）、**是否需要 @人**（开关 + `author` / `assignee` / `reviewer` / 指定 GitHub 登录名；固定登录名须已在 `config.mentions.logins` 里，不在时保存前提示）、「应用到全部」（把这张卡片的通知类型 / 通知渠道 / @人 复制到其它卡片，只改页面状态，点保存才落库）、「取消订阅（移出卡片）」。
-6. 「保存卡片配置」→ 卡片状态生成 `routes` 后 `PUT /api/config`（仍走服务端严格校验、版本历史、`updated_at`）；成功后可继续编辑或刷新。
-7. 折叠的「高级模式」保留整份配置 JSON 编辑框（`mentions.logins` / `mentions.default` 仍在这里改）与「按 JSON 保存」；历史版本列表点某一版 → `GET /api/revisions/{id}` 回填到卡片与高级 JSON（只填不自动保存）。
+3. 「飞书接入」卡片：App ID 输入框、App Secret 密码框、「保存并验证」→ `PUT /api/feishu/credentials`；状态行显示「已连接 `<app_id>` · secret 尾号 xxxx」/ 未配置 / 失效标红；保存成功后自动重拉 `GET /api/feishu/chats` 与 `GET /api/feishu/roster`。卡片下方两张实时表（点「加载配置」后自动拉，也可点「刷新名册」）：**群名册**列出群名 / chat_id / 机器人数 / 人数 / 被当前规则引用条数；**花名册**列出机器人 + 人（名称 / 类型 / open_id / 所在群 / **@ 用的键** 可编辑输入 + 「取消绑定」），并把 `mentions.logins` 里存在但名册里没有的条目也列出、标「不在任何群」。改键即写 `mentions.logins[键] = { feishu: { id, name } }`（保留该键已有的其它渠道映射）；键与其它条目冲突时提示「已被占用，未覆盖」；清空 = 解绑。读入时把旧的字符串形式 `feishu: "ou_…"` 归一成 `{ id, name }`（name 用花名册里的名字，查不到用 id）。花名册下方是 **@ 人回落**（`mentions.default.feishu`）：条目可编辑 id / name、从花名册下拉挑选或手填、可删（空 = 不设 `default` 键；其它渠道的回落原样保留）。
+4. 仓库列表：`GET /api/github/repos` 单列展示（仓库全名不截断、描述换行，带搜索框），勾选要订阅的仓库 → 生成一张空卡片（提示用「添加规则」选预设）。
+5. 仓库订阅卡片（`<details>` 默认折叠；展开状态存在内存里，重渲染后保留；上方有「全部展开」「全部收起」）：summary 一行显示 `仓库名（多仓显示「多仓共用：A / B」） · N 条规则 · 渠道数 · 是否 @人`。卡片内可编辑 **仓库组**（`match.repo`，空格/逗号分隔 `owner/name`，卡片 key 随保存重算；同组仓库的规则共用一张卡）。卡片里每条规则是一个可折叠的 `<details class="rule">`（summary 一行 `事件 · 动作 → 群名（@ 谁）`），展开后可编辑全部字段：**名称** `name`；**事件**（已选 chips + 下拉从 GitHub 事件清单添加 / 移除）；**动作**（文本，空格/逗号分隔，按已选事件给 datalist 建议）；**过滤条件** 五个键各一行（`conclusion` / `branch` / `reviewState` / `changedLabel` 逗号分隔文本，空 = 不设该键、保存时不写空数组；`draft` 三态下拉 不限 / true / false；`changedLabel` 带 datalist，单仓卡片自动拉 `GET /api/github/labels?repo=` 一次，失败静默退回手填）；**是否需要 @人** 开关 + `actor` / `author` / `assignee` / `reviewer` 复选 + 从 `mentions.logins` 勾选（显示「名称 · 键」；不在 `mentions.logins` 里的固定登录名也会标出并可移除）；**通知渠道**（可多个：新增渠道只提供 feishu，下拉选 `GET /api/feishu/chats` 的群，列表不可用时手填 chat_id；已有配置里的 telegram / webhook 渠道照原样显示并保留，不会丢失或改写）；以及「删除这条规则」。卡片底部：「添加规则」选预设（PR / Issue / CI 失败 / Release / 按标签 @人 / 自定义）追加一条并展开；「应用到全部」（把该卡片第一条规则的渠道与 @人 设置复制到其它所有卡片的每条规则，不动 `match` / `name` / `filters`，只改页面状态）；「取消订阅（移出卡片）」。
+6. 「保存卡片配置」→ 先按与 `src/config.ts` 相同的口径检查（事件非空、渠道非空且 type 合法、target 非空、`changedLabel` 需要 `issues`/`pull_request` 且动作允许、`reviewState` 需要 `pull_request_review`、`draft` 必须是布尔、固定登录名必须在 `mentions.logins` 里）→ 剥离空的过滤条件数组 → 把卡片规则顺序拼成 `routes`（`mentions` 原样带上）后 `PUT /api/config`（仍走服务端严格校验、版本历史、`updated_at`）；成功后可继续编辑或刷新。
+7. 折叠的「高级模式」保留整份配置 JSON 编辑框与「按 JSON 保存」（`mentions.logins` / `mentions.default` 也可在飞书接入下的花名册里维护，两处都能改）；历史版本列表点某一版 → `GET /api/revisions/{id}` 回填到卡片与高级 JSON（只填不自动保存）。
 
-向后兼容：已有配置加载后不做修改直接保存语义等价。可辨认的规则折叠成卡片；卡片表达不了的特殊规则（例如 `hive-erp` 的 `ready_for_review` → @指定登录名）原样保留为卡片的高级规则；卡片生成的 PR action 集合会自动避开这些保留规则已覆盖的 action，避免同一事件双发。
+向后兼容：旧脚本块 `notify-router-config-model`（`NotifyRouterConfigModel`）保留不动；新页面使用 `notify-router-rules-model`（`NotifyRouterRuleModel`）。加载已有配置时按 `match.repo` 分组为卡片（多仓共用一组就是一张多仓卡片），规则往返等价（条数与字段不丢）；保存前剥离空的过滤器数组，服务端校验通过即生效。
 
 `wrangler.toml` 的 `[assets]` 把 `./web` 作为静态资源绑定为 `ASSETS`，并**故意不设 `not_found_handling`**（SPA fallback 会把 `/gh` 的 404 变成 index.html）。`/gh`、`/health`、`/api/*` 由 Worker 先处理，其余路径才交给 `ASSETS.fetch`。
 
