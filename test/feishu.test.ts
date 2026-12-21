@@ -410,13 +410,15 @@ describe("feishuChannel thread anchors", () => {
   });
 });
 
-describe("feishuChannel event-kind topics (v1.2)", () => {
-  it("replies under the first root for repeated events of the same kind", async () => {
+describe("feishuChannel topics per issue/PR number (v1.3)", () => {
+  it("replies under the first root for repeated events of the same issue/PR", async () => {
     const calls: Call[] = [];
     mockFeishu(calls, { rootMessageIds: ["om_opened_root"] });
     const env = makeEnv();
     const channel = feishuChannel(env);
     const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+
+    expect(opened.topicNumber).toBe(42);
 
     await channel.send("oc_chat_1", opened);
     await channel.send("oc_chat_1", opened);
@@ -429,95 +431,124 @@ describe("feishuChannel event-kind topics (v1.2)", () => {
     );
     const anchors = await anchorRows(env.DB);
     expect(anchors).toHaveLength(1);
-    expect(anchors[0].thread_key).toBe(`${REPO}#pull_request:opened`);
+    expect(anchors[0].thread_key).toBe(`${REPO}#42`);
   });
 
-  it("gives opened, merged and closed PRs three independent topics for the same repo", async () => {
+  it("keeps opened, review and merged events of one PR in a single topic", async () => {
     const calls: Call[] = [];
-    mockFeishu(calls, { rootMessageIds: ["om_open", "om_merge", "om_close"] });
+    mockFeishu(calls, { rootMessageIds: ["om_pr42_root"] });
     const env = makeEnv();
     const channel = feishuChannel(env);
     const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+    const reviewed = renderedMessage("pull_request_review", "submitted", {
+      action: "submitted",
+      pull_request: PR_PAYLOAD.pull_request,
+      review: {
+        state: "approved",
+        html_url: "https://github.com/niuda-dev-hub/notify-router/pull/42#pullrequestreview-1",
+        user: { login: "bob" },
+      },
+    });
     const merged = renderedMessage("pull_request", "closed", {
       ...PR_PAYLOAD,
       action: "closed",
       pull_request: { ...PR_PAYLOAD.pull_request, merged: true },
-    });
-    const closed = renderedMessage("pull_request", "closed", {
-      ...PR_PAYLOAD,
-      action: "closed",
-      pull_request: { ...PR_PAYLOAD.pull_request, merged: false },
     });
 
     expect(opened.threadKind).toBe("pull_request:opened");
+    expect(reviewed.threadKind).toBe("pull_request_review:submitted");
     expect(merged.threadKind).toBe("pull_request:merged");
-    expect(closed.threadKind).toBe("pull_request:closed");
-    expect(opened.needsAction).toBe(false);
-    expect(merged.needsAction).toBe(false);
-    expect(closed.needsAction).toBe(false);
+    expect([opened.topicNumber, reviewed.topicNumber, merged.topicNumber]).toEqual([42, 42, 42]);
 
     await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", reviewed);
     await channel.send("oc_chat_1", merged);
-    await channel.send("oc_chat_1", closed);
 
-    expect(calls.filter(isRootPost)).toHaveLength(3);
-    expect(calls.filter(isReply)).toHaveLength(0);
+    expect(calls.filter(isRootPost)).toHaveLength(1);
+    expect(calls.filter(isReply).map((c) => c.url)).toEqual([
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_pr42_root/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_pr42_root/reply",
+    ]);
 
     const anchors = await anchorRows(env.DB);
     expect(anchors.map((a) => [a.thread_key, a.root_message_id])).toEqual([
-      [`${REPO}#pull_request:closed`, "om_close"],
-      [`${REPO}#pull_request:merged`, "om_merge"],
-      [`${REPO}#pull_request:opened`, "om_open"],
-    ]);
-
-    await channel.send("oc_chat_1", opened);
-    await channel.send("oc_chat_1", merged);
-    await channel.send("oc_chat_1", closed);
-
-    expect(calls.filter(isRootPost)).toHaveLength(3);
-    expect(calls.filter(isReply).map((c) => c.url)).toEqual([
-      "https://open.feishu.cn/open-apis/im/v1/messages/om_open/reply",
-      "https://open.feishu.cn/open-apis/im/v1/messages/om_merge/reply",
-      "https://open.feishu.cn/open-apis/im/v1/messages/om_close/reply",
+      [`${REPO}#42`, "om_pr42_root"],
     ]);
   });
 
-  it("separates closed (merged=false) from merged (merged=true) for the same repo", async () => {
+  it("gives different issue/PR numbers independent topics", async () => {
     const calls: Call[] = [];
-    mockFeishu(calls, { rootMessageIds: ["om_merged", "om_closed"] });
+    mockFeishu(calls, { rootMessageIds: ["om_pr42", "om_pr43"] });
     const env = makeEnv();
     const channel = feishuChannel(env);
-    const merged = renderedMessage("pull_request", "closed", {
+    const pr42 = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+    const pr43 = renderedMessage("pull_request", "opened", {
       ...PR_PAYLOAD,
-      action: "closed",
-      pull_request: { ...PR_PAYLOAD.pull_request, merged: true },
-    });
-    const closed = renderedMessage("pull_request", "closed", {
-      ...PR_PAYLOAD,
-      action: "closed",
-      pull_request: { ...PR_PAYLOAD.pull_request, merged: false },
+      number: 43,
+      pull_request: {
+        ...PR_PAYLOAD.pull_request,
+        number: 43,
+        html_url: "https://github.com/niuda-dev-hub/notify-router/pull/43",
+      },
     });
 
-    await channel.send("oc_chat_1", merged);
-    await channel.send("oc_chat_1", closed);
-    await channel.send("oc_chat_1", merged);
-    await channel.send("oc_chat_1", closed);
+    await channel.send("oc_chat_1", pr42);
+    await channel.send("oc_chat_1", pr43);
+    await channel.send("oc_chat_1", pr42);
+    await channel.send("oc_chat_1", pr43);
 
     expect(calls.filter(isRootPost)).toHaveLength(2);
     expect(calls.filter(isReply).map((c) => c.url)).toEqual([
-      "https://open.feishu.cn/open-apis/im/v1/messages/om_merged/reply",
-      "https://open.feishu.cn/open-apis/im/v1/messages/om_closed/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_pr42/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_pr43/reply",
     ]);
     const anchors = await anchorRows(env.DB);
-    expect(anchors.map((a) => a.thread_key)).toEqual([
-      `${REPO}#pull_request:closed`,
-      `${REPO}#pull_request:merged`,
+    expect(anchors.map((a) => [a.thread_key, a.root_message_id])).toEqual([
+      [`${REPO}#42`, "om_pr42"],
+      [`${REPO}#43`, "om_pr43"],
     ]);
   });
 
-  it("opens a brand-new topic for every ready_for_review and keeps existing anchors intact", async () => {
+  it("keeps issue opened, assigned and comment events of one issue in a single topic", async () => {
     const calls: Call[] = [];
-    mockFeishu(calls, { rootMessageIds: ["om_opened", "om_ready_1", "om_ready_2"] });
+    mockFeishu(calls, { rootMessageIds: ["om_issue23_root"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const issue = {
+      number: 23,
+      title: "Topics per issue",
+      html_url: "https://github.com/niuda-dev-hub/notify-router/issues/23",
+      user: { login: "alice" },
+    };
+    const opened = renderedMessage("issues", "opened", { action: "opened", issue });
+    const assigned = renderedMessage("issues", "assigned", {
+      action: "assigned",
+      issue: { ...issue, assignee: { login: "mazai" } },
+    });
+    const commented = renderedMessage("issue_comment", "created", {
+      action: "created",
+      issue,
+      comment: {
+        html_url: "https://github.com/niuda-dev-hub/notify-router/issues/23#issuecomment-1",
+        user: { login: "bob" },
+      },
+    });
+
+    expect([opened.topicNumber, assigned.topicNumber, commented.topicNumber]).toEqual([23, 23, 23]);
+
+    await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", assigned);
+    await channel.send("oc_chat_1", commented);
+
+    expect(calls.filter(isRootPost)).toHaveLength(1);
+    expect(calls.filter(isReply)).toHaveLength(2);
+    const anchors = await anchorRows(env.DB);
+    expect(anchors.map((a) => a.thread_key)).toEqual([`${REPO}#23`]);
+  });
+
+  it("posts ready_for_review into the PR topic instead of opening a new one", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_opened"] });
     const env = makeEnv();
     const channel = feishuChannel(env);
     const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
@@ -528,42 +559,51 @@ describe("feishuChannel event-kind topics (v1.2)", () => {
 
     expect(ready.threadKind).toBe("pull_request:ready_for_review");
     expect(ready.needsAction).toBe(true);
+    expect(ready.topicNumber).toBe(42);
 
     await channel.send("oc_chat_1", opened);
     await channel.send("oc_chat_1", ready);
     await channel.send("oc_chat_1", ready);
     await channel.send("oc_chat_1", opened);
 
-    expect(calls.filter(isRootPost)).toHaveLength(3);
-    const replies = calls.filter(isReply);
-    expect(replies).toHaveLength(1);
-    expect(replies[0].url).toBe(
+    expect(calls.filter(isRootPost)).toHaveLength(1);
+    expect(calls.filter(isReply).map((c) => c.url)).toEqual([
       "https://open.feishu.cn/open-apis/im/v1/messages/om_opened/reply",
-    );
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_opened/reply",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_opened/reply",
+    ]);
 
     const anchors = await anchorRows(env.DB);
     expect(anchors).toHaveLength(1);
     expect(anchors[0]).toMatchObject({
-      thread_key: `${REPO}#pull_request:opened`,
+      thread_key: `${REPO}#42`,
       root_message_id: "om_opened",
     });
   });
 
-  it("never queries, upserts or deletes anchors for ready_for_review", async () => {
+  it("posts CI failure into the PR topic when the run carries a pull_request number", async () => {
     const calls: Call[] = [];
-    mockFeishu(calls, { rootMessageIds: ["om_ready_root"] });
-    const { db, touched } = strictAnchorDb(makeEnv().DB);
-    const env = makeEnv({ DB: db });
-    const ready = renderedMessage("pull_request", "ready_for_review", {
-      ...PR_PAYLOAD,
-      action: "ready_for_review",
+    mockFeishu(calls, { rootMessageIds: ["om_pr_root"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const opened = renderedMessage("pull_request", "opened", PR_PAYLOAD);
+    const failed = renderedMessage("workflow_run", "completed", {
+      ...WORKFLOW_PAYLOAD,
+      workflow_run: { ...WORKFLOW_PAYLOAD.workflow_run, pull_requests: [{ number: 42 }] },
     });
 
-    await expect(feishuChannel(env).send("oc_chat_1", ready)).resolves.toBeUndefined();
+    expect(failed.threadKind).toBe("workflow_run:failure");
+    expect(failed.needsAction).toBe(true);
+    expect(failed.topicNumber).toBe(42);
 
-    expect(touched).toEqual([]);
+    await channel.send("oc_chat_1", opened);
+    await channel.send("oc_chat_1", failed);
+    await channel.send("oc_chat_1", failed);
+
     expect(calls.filter(isRootPost)).toHaveLength(1);
-    expect(calls.filter(isReply)).toHaveLength(0);
+    expect(calls.filter(isReply)).toHaveLength(2);
+    const anchors = await anchorRows(env.DB);
+    expect(anchors.map((a) => a.thread_key)).toEqual([`${REPO}#42`]);
   });
 
   it("opens a new root for CI failure and timed_out without touching anchors", async () => {
@@ -614,5 +654,42 @@ describe("feishuChannel event-kind topics (v1.2)", () => {
     const anchors = await anchorRows(env.DB);
     expect(anchors).toHaveLength(1);
     expect(anchors[0].thread_key).toBe(`${REPO}#workflow_run:success`);
+  });
+
+  it("keeps the event-kind key for events without a number (release, push)", async () => {
+    const calls: Call[] = [];
+    mockFeishu(calls, { rootMessageIds: ["om_release_root", "om_push_root"] });
+    const env = makeEnv();
+    const channel = feishuChannel(env);
+    const release = renderedMessage("release", "published", {
+      action: "published",
+      release: {
+        tag_name: "v1.3.0",
+        html_url: "https://github.com/niuda-dev-hub/notify-router/releases/tag/v1.3.0",
+        author: { login: "alice" },
+      },
+    });
+    const push = renderedMessage("push", undefined, {
+      ref: "refs/heads/main",
+      repository: { full_name: REPO, html_url: "https://github.com/niuda-dev-hub/notify-router" },
+      commits: [],
+      pusher: { name: "alice" },
+    });
+
+    expect(release.topicNumber).toBeUndefined();
+    expect(push.topicNumber).toBeUndefined();
+
+    await channel.send("oc_chat_1", release);
+    await channel.send("oc_chat_1", release);
+    await channel.send("oc_chat_1", push);
+    await channel.send("oc_chat_1", push);
+
+    expect(calls.filter(isRootPost)).toHaveLength(2);
+    expect(calls.filter(isReply)).toHaveLength(2);
+    const anchors = await anchorRows(env.DB);
+    expect(anchors.map((a) => a.thread_key)).toEqual([
+      `${REPO}#push:updated`,
+      `${REPO}#release:published`,
+    ]);
   });
 });

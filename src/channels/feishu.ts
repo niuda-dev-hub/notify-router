@@ -191,10 +191,20 @@ export function feishuChannel(env: Env): Channel {
       const post = buildFeishuPost(message);
       const content = JSON.stringify({ zh_cn: post, en_us: post });
       const needsAction = message.needsAction === true;
-      const repoPart = !needsAction && typeof message.repo === "string" ? message.repo.trim() : "";
+      const repoPart = typeof message.repo === "string" ? message.repo.trim() : "";
+      // One topic per Issue/PR: any event carrying a number goes under `<repo>#<number>`,
+      // even when it needs action (ready_for_review, dismissed review, CI failure).
+      const numberPart =
+        typeof message.topicNumber === "number" && Number.isInteger(message.topicNumber) && message.topicNumber > 0
+          ? String(message.topicNumber)
+          : "";
       const kindPart =
         !needsAction && typeof message.threadKind === "string" ? message.threadKind.trim() : "";
-      const threadKey = repoPart && kindPart ? `${repoPart}#${kindPart}` : "";
+      const threadKey = repoPart && numberPart
+        ? `${repoPart}#${numberPart}`
+        : repoPart && kindPart
+          ? `${repoPart}#${kindPart}`
+          : "";
       const db = env.DB;
 
       let anchor: ThreadAnchorRow | null = null;

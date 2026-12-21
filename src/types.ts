@@ -26,6 +26,11 @@ export interface NotifyMessage {
   threadKind?: string;
   /** True for events that always deserve a brand-new topic (ready_for_review, CI failure). */
   needsAction?: boolean;
+  /**
+   * Issue / PR number the event belongs to. When present, Feishu groups every
+   * notification of that issue/PR under one topic, ignoring threadKind.
+   */
+  topicNumber?: number;
 }
 
 /**

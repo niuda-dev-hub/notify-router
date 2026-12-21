@@ -10,17 +10,47 @@ export interface RenderedBase {
   url?: string;
   threadKind: string;
   needsAction: boolean;
+  /** Issue / PR number this event belongs to (Feishu topic aggregation key). */
+  topicNumber?: number;
+}
+
+function positiveInt(v: any): number | undefined {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
+/**
+ * Issue / PR number the event belongs to, if any. Issues and pull requests share
+ * one numbering space per repo, so the bare number is enough as a topic key.
+ */
+export function eventTopicNumber(event: string, payload: any): number | undefined {
+  switch (event) {
+    case "pull_request":
+      return positiveInt(payload?.pull_request?.number) ?? positiveInt(payload?.number);
+    case "issues":
+    case "issue_comment":
+      return positiveInt(payload?.issue?.number);
+    case "pull_request_review":
+      return positiveInt(payload?.pull_request?.number);
+    case "workflow_run": {
+      const prs = payload?.workflow_run?.pull_requests;
+      return Array.isArray(prs) ? positiveInt(prs[0]?.number) : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /**
  * Stable event kind for Feishu topic keys, plus whether the event should always
- * open a brand-new topic (action needed by a human).
+ * open a brand-new topic (action needed by a human), plus the Issue/PR number
+ * when the event belongs to one.
  */
 export function eventThreading(
   event: string,
   action: string | undefined,
   payload: any,
-): { threadKind: string; needsAction: boolean } {
+): { threadKind: string; needsAction: boolean; topicNumber?: number } {
+  const topicNumber = eventTopicNumber(event, payload);
   const act = action ?? "updated";
   switch (event) {
     case "pull_request": {
@@ -33,28 +63,30 @@ export function eventThreading(
       return {
         threadKind: `pull_request:${verb}`,
         needsAction: action === "ready_for_review",
+        topicNumber,
       };
     }
     case "issues":
-      return { threadKind: `issues:${act}`, needsAction: false };
+      return { threadKind: `issues:${act}`, needsAction: false, topicNumber };
     case "workflow_run": {
       const run = payload?.workflow_run ?? {};
       const outcome = run.conclusion ?? run.status ?? "updated";
       return {
         threadKind: `workflow_run:${outcome}`,
         needsAction: run.conclusion === "failure" || run.conclusion === "timed_out",
+        topicNumber,
       };
     }
     case "release":
-      return { threadKind: `release:${act}`, needsAction: false };
+      return { threadKind: `release:${act}`, needsAction: false, topicNumber };
     case "issue_comment":
-      return { threadKind: `issue_comment:${act}`, needsAction: false };
+      return { threadKind: `issue_comment:${act}`, needsAction: false, topicNumber };
     case "pull_request_review": {
       const dismissed = action === "dismissed";
-      return { threadKind: `pull_request_review:${act}`, needsAction: dismissed };
+      return { threadKind: `pull_request_review:${act}`, needsAction: dismissed, topicNumber };
     }
     default:
-      return { threadKind: `${event}:${act}`, needsAction: false };
+      return { threadKind: `${event}:${act}`, needsAction: false, topicNumber };
   }
 }
 
@@ -150,8 +182,8 @@ export function describeEvent(event: string, action: string | undefined, payload
   }
 
   if (actor) add("Actor", actor);
-  const { threadKind, needsAction } = eventThreading(event, action, payload);
-  return { title, lines, url, threadKind, needsAction };
+  const { threadKind, needsAction, topicNumber } = eventThreading(event, action, payload);
+  return { title, lines, url, threadKind, needsAction, topicNumber };
 }
 
 export interface MessageInput {
@@ -178,5 +210,6 @@ export function buildMessage(input: MessageInput): NotifyMessage {
     mentions: [],
     threadKind: described.threadKind,
     needsAction: described.needsAction,
+    topicNumber: described.topicNumber,
   };
 }

@@ -195,7 +195,7 @@ cron scheduled()（*/5 * * * *）
 }
 ```
 
-`conclusion` 为 `failure` 或 `timed_out` 的完成事件会开新话题（见第 5 节）。
+`conclusion` 为 `failure` 或 `timed_out` 的完成事件标 `needsAction`：带关联 PR 号的落进该 PR 话题，没有关联 PR 的每次开新话题（见第 5 节）。
 
 ### 3.3 issue 标签变化
 
@@ -243,7 +243,7 @@ cron scheduled()（*/5 * * * *）
 
 - 想同时收 `changes_requested`，写 `"reviewState": ["approved", "changes_requested"]`。
 - 撤销的规则用 `action: ["dismissed"]` 就够了；渲染层把 `action === "dismissed"` 或 `review.state === "dismissed"` 都当作审核被撤销（想更严可以再加 `"filters": { "reviewState": "dismissed" }`）。
-- `dismissed` 事件会开新话题并标 `needsAction`（见第 5 节）。
+- `dismissed` 事件标 `needsAction`，落进该 PR 自己的话题（见第 5 节）。
 
 审核消息的渲染内容（`src/render.ts`）：
 
@@ -347,9 +347,26 @@ cron scheduled()（*/5 * * * *）
 
 ## 5. 飞书话题锚定
 
-飞书消息按 **群（chat_id）× 仓库（repo）× 事件类型（threadKind）** 锚定：同一类型的事件回复在首条消息的话题下，不同类型各自独立。
+飞书消息按 **群（chat_id）× 仓库（repo）× Issue/PR 单号（`topicNumber`）** 锚定：同一张 Issue / PR 的所有通知（`opened` / `assigned` / 评论 / 复核 / CI 结果 / `ready_for_review` / `merged` / `closed`）都回复进同一个话题——第一条建根消息，其余 `reply_in_thread` 到该根消息。没有单号的事件（`release`、`push`、没有关联 PR 的 `workflow_run`）沿用旧的 **群 × 仓库 × 事件类型（`threadKind`）** 口径。
 
-### 5.1 `threadKind` 规则（`src/render.ts` 的 `eventThreading`）
+### 5.1 单号来源（`src/render.ts` 的 `eventTopicNumber`）
+
+`buildMessage()` 把单号落到 `NotifyMessage.topicNumber`（正整数，取不到就是 `undefined`）：
+
+| 事件 | 单号来源 |
+| --- | --- |
+| `pull_request` | `pull_request.number`（回落 payload 顶层 `number`） |
+| `issues` / `issue_comment` | `issue.number`（评论挂在 PR 上时即该 PR 号） |
+| `pull_request_review` | `pull_request.number` |
+| `workflow_run` | `workflow_run.pull_requests[0].number`（可为空） |
+| `release` / `push` / 其它 | 无 |
+
+### 5.2 `threadKey` 规则（`src/channels/feishu.ts`）
+
+- 有单号 → `<repo>#<number>`。GitHub 同仓 Issue 与 PR 共享编号空间，不会撞号。
+- 无单号 → `<repo>#<threadKind>`（`threadKind` 见下表）。
+
+### 5.3 `threadKind` 规则（`src/render.ts` 的 `eventThreading`）
 
 | 事件 | `threadKind` | 说明 |
 | --- | --- | --- |
@@ -361,25 +378,28 @@ cron scheduled()（*/5 * * * *）
 | `pull_request_review` | `pull_request_review:<action>` | 无 action 时 `pull_request_review:updated` |
 | 其它 | `<event>:<action 或 updated>` | 如 `push:updated`、`watch:started` |
 
-`repo` 为空或 `threadKind` 为空的消息**不做锚定**（每次都是新消息）。
+`repo` 为空、或既没有单号也没有 `threadKind` 的消息**不做锚定**（每次都是新消息）。
 
-### 5.2 锚定流程
+### 5.4 锚定流程
 
-- 该 `(chat_id, repo, kind)` 还没有锚点 → 发一条普通新消息（`POST /im/v1/messages?receive_id_type=chat_id`），把返回的 `data.message_id` 写入 `thread_anchors`（`channel = "feishu"`、`target = chat_id`、`thread_key = <repo>#<threadKind>`）。
+- 该 `(chat_id, repo, key)` 还没有锚点 → 发一条普通新消息（`POST /im/v1/messages?receive_id_type=chat_id`），把返回的 `data.message_id` 写入 `thread_anchors`（`channel = "feishu"`、`target = chat_id`、`thread_key` 按 5.2 规则：有单号 `<repo>#<number>`，无单号 `<repo>#<threadKind>`）。
 - 已有锚点 → 发回复：`POST /open-apis/im/v1/messages/{root_message_id}/reply`，body `{ "msg_type": "post", "content": …, "reply_in_thread": true }`。在**话题群**里回复会落进根消息的话题；在**普通群**里表现为根消息下的线程回复。
 - 立即发送（`waitUntil`）和 `scheduled()` 重试走同一套逻辑，不需要额外配置或迁移。
 
-### 5.3 `needsAction`：每次开新话题
+### 5.5 `needsAction` 与新话题
 
-以下事件消息带 `needsAction: true`，**永远发新的根消息、且完全不读/写/删 `thread_anchors`**：
+`needsAction: true` 仍然标记「需要人处理」，但**有单号时不再强制新开话题**：
 
-- `pull_request` 的 `ready_for_review`
-- `pull_request_review` 的 `dismissed`（审核被撤销）
-- `workflow_run` 的 `workflow_run.conclusion` 为 `failure` 或 `timed_out`（GitHub 只在完成后带 conclusion）
+- 有单号（`pull_request` 的 `ready_for_review`、`pull_request_review` 的 `dismissed`、带 `pull_requests[0].number` 的 `workflow_run` 失败/超时）→ 正常读/写锚点，消息落进该单自己的话题。
+- 无单号且 `needsAction`（例如 main 分支上、没有关联 PR 的 CI 失败）→ 每次发新的根消息，且完全不读/写/删 `thread_anchors`：
 
-（`workflow_run` 的 `success` 等其它结论仍按 `workflow_run:<conclusion>` 正常锚定。）
+  - `pull_request` 的 `ready_for_review`（payload 缺单号时）
+  - `pull_request_review` 的 `dismissed`（审核被撤销，payload 缺单号时）
+  - `workflow_run` 的 `workflow_run.conclusion` 为 `failure` 或 `timed_out` 且没有 `pull_requests[0].number`（GitHub 只在完成后带 conclusion）
 
-### 5.4 锚点失效回落
+（`workflow_run` 的 `success` 等其它结论、以及带单号的失败，都按单号正常锚定。）
+
+### 5.6 锚点失效回落
 
 - 回复失败（根消息被撤回/删除等）→ 删除该锚点 → 发一条新的根消息 → 把新的 `message_id` 存为锚点（只回落一次）。如果这次新根消息也失败，错误向上抛，交给 outbox 重试。
 - 发送成功后锚点写入/删除失败只打日志、不抛错（避免发送成功却让 outbox 重试造成重复通知）。
@@ -533,7 +553,7 @@ Telegram 细节：标题加粗、正文逐行转义 HTML（`& < > "`），URL �
 
 `migrations/0002_thread_anchors.sql`：
 
-- `thread_anchors`：主键 `(channel, target, thread_key)`，`root_message_id`、`created_at`、`updated_at`。目前由飞书渠道使用（`channel = "feishu"`、`target = chat_id`、`thread_key = <repo>#<threadKind>`）。
+- `thread_anchors`：主键 `(channel, target, thread_key)`，`root_message_id`、`created_at`、`updated_at`。目前由飞书渠道使用（`channel = "feishu"`、`target = chat_id`、`thread_key = <repo>#<单号>`，无单号的事件用 `<repo>#<threadKind>`）。
 
 `migrations/0003_config.sql`：
 
@@ -620,7 +640,7 @@ npx wrangler d1 execute notify-router --remote \
    }
    ```
 
-   `send(target, message)` 拿到的 `NotifyMessage` 有：`deliveryId`、`event`、`action`、`repo`、`title`、`lines`、`url`、`mentions`（已按该渠道解析好的 `{id, name}[]`）、`threadKind`、`needsAction`。
+   `send(target, message)` 拿到的 `NotifyMessage` 有：`deliveryId`、`event`、`action`、`repo`、`title`、`lines`、`url`、`mentions`（已按该渠道解析好的 `{id, name}[]`）、`threadKind`、`needsAction`、`topicNumber`（Issue/PR 单号，没有则为 `undefined`）。
 2. 在 `src/channels/index.ts` 的 `FACTORIES` 里注册一行：`my: myChannel,`（`createChannels` 里也补一行，保持一致）。
 3. 在 `src/types.ts` 里把 `"my"` 加进 `ChannelType` 和 `CHANNEL_TYPES`（`ROUTES_JSON` 的 `channels[].type` 校验用的就是 `CHANNEL_TYPES`），并把该渠道的凭据字段加到 `Env` 接口。
 4. 凭据在部署时用 `npx wrangler secret put <NAME>` 配置（见 [deploy.md](deploy.md)）。
