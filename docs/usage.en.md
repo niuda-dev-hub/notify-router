@@ -207,8 +207,8 @@ Every snippet below can be pasted into the `routes` array (replace the ids and
 }
 ```
 
-`ready_for_review` opens a brand-new topic (see section 5); `opened` uses
-regular topic anchoring.
+`ready_for_review` sets `needsAction` and lands in that PR's own topic, just
+like `opened` (see section 5).
 
 ### 3.2 CI failure (workflow_run)
 
@@ -229,8 +229,9 @@ regular topic anchoring.
 }
 ```
 
-A completed run with conclusion `failure` or `timed_out` opens a new topic (see
-section 5).
+A completed run with conclusion `failure` or `timed_out` sets `needsAction`: it
+lands in the linked PR's topic when the run carries a PR number, and opens a new
+topic when it does not (see section 5).
 
 ### 3.3 Issue label changed
 
@@ -284,7 +285,8 @@ use `"action": ["labeled"]`.
   `action === "dismissed"` or `review.state === "dismissed"` as a revoked
   approval (add `"filters": { "reviewState": "dismissed" }` if you want it
   stricter).
-- A `dismissed` event opens a new topic and sets `needsAction` (see section 5).
+- A `dismissed` event sets `needsAction` and lands in that PR's own topic (see
+  section 5).
 
 What a review message contains (`src/render.ts`):
 
@@ -408,11 +410,34 @@ Fallback rules:
 
 ## 5. Feishu topic anchoring
 
-Feishu messages are anchored per **chat (chat_id) × repository (repo) × event
-kind (threadKind)**: events of the same kind reply under the first message's
-topic, different kinds stay separate.
+Feishu messages are anchored per **chat (chat_id) × repository (repo) × issue/PR
+number (`topicNumber`)**: every notification about one issue or pull request
+(`opened` / `assigned` / comments / reviews / CI results / `ready_for_review` /
+`merged` / `closed`) lands in that item's single topic — the first message
+becomes the root, the rest are `reply_in_thread` replies to it. Events without a
+number (`release`, `push`, a `workflow_run` with no linked PR) keep the older
+**chat × repo × event kind (`threadKind`)** rule.
 
-### 5.1 `threadKind` rules (`eventThreading` in `src/render.ts`)
+### 5.1 Where the number comes from (`eventTopicNumber` in `src/render.ts`)
+
+`buildMessage()` puts it on `NotifyMessage.topicNumber` (a positive integer, or
+`undefined` when unavailable):
+
+| Event | Number source |
+| --- | --- |
+| `pull_request` | `pull_request.number` (falls back to the top-level `number`) |
+| `issues` / `issue_comment` | `issue.number` (for a PR comment this is the PR number) |
+| `pull_request_review` | `pull_request.number` |
+| `workflow_run` | `workflow_run.pull_requests[0].number` (may be absent) |
+| `release` / `push` / anything else | none |
+
+### 5.2 `threadKey` rule (`src/channels/feishu.ts`)
+
+- With a number → `<repo>#<number>`. Issues and pull requests share one numbering
+  space per repo, so numbers never collide.
+- Without a number → `<repo>#<threadKind>` (see the table below).
+
+### 5.3 `threadKind` rules (`eventThreading` in `src/render.ts`)
 
 | Event | `threadKind` | Notes |
 | --- | --- | --- |
@@ -424,15 +449,16 @@ topic, different kinds stay separate.
 | `pull_request_review` | `pull_request_review:<action>` | `pull_request_review:updated` when no action |
 | anything else | `<event>:<action or updated>` | e.g. `push:updated`, `watch:started` |
 
-Messages with an empty `repo` or empty `threadKind` are **never anchored**
-(always a new message).
+Messages with an empty `repo`, or with neither a number nor a `threadKind`, are
+**never anchored** (always a new message).
 
-### 5.2 Anchoring flow
+### 5.4 Anchoring flow
 
-- No anchor for `(chat_id, repo, kind)` yet → post a normal new message
+- No anchor for `(chat_id, repo, key)` yet → post a normal new message
   (`POST /im/v1/messages?receive_id_type=chat_id`) and store the returned
   `data.message_id` in `thread_anchors` (`channel = "feishu"`,
-  `target = chat_id`, `thread_key = <repo>#<threadKind>`).
+  `target = chat_id`, `thread_key` per 5.2: `<repo>#<number>` with a number,
+  `<repo>#<threadKind>` without).
 - Anchor exists → post a reply:
   `POST /open-apis/im/v1/messages/{root_message_id}/reply` with body
   `{ "msg_type": "post", "content": …, "reply_in_thread": true }`. In a **topic
@@ -441,20 +467,29 @@ Messages with an empty `repo` or empty `threadKind` are **never anchored**
 - Immediate sends (`waitUntil`) and `scheduled()` retries use the same logic; no
   extra configuration or migration needed.
 
-### 5.3 `needsAction`: always a new topic
+### 5.5 `needsAction` and new topics
 
-The following messages carry `needsAction: true` and **always post a new root
-message without reading, writing or deleting `thread_anchors` at all**:
+`needsAction: true` still means "a human must act", but a message **with a
+number no longer forces a new topic**:
 
-- `pull_request` `ready_for_review`
-- `pull_request_review` `dismissed` (approval revoked)
-- `workflow_run` whose `workflow_run.conclusion` is `failure` or `timed_out`
-  (GitHub only carries a conclusion once the run completes)
+- With a number (`pull_request` `ready_for_review`, `pull_request_review`
+  `dismissed`, a failed/timed-out `workflow_run` carrying
+  `pull_requests[0].number`) → anchors are read/written normally and the message
+  lands in that item's own topic.
+- Without a number and `needsAction` (e.g. a CI failure on `main` with no linked
+  PR) → **always post a new root message without reading, writing or deleting
+  `thread_anchors` at all**:
 
-(`workflow_run` with other conclusions such as `success` is still anchored
-normally under `workflow_run:<conclusion>`.)
+  - `pull_request` `ready_for_review` (payload without a number)
+  - `pull_request_review` `dismissed` (approval revoked, payload without a number)
+  - `workflow_run` whose `workflow_run.conclusion` is `failure` or `timed_out`
+    and that has no `pull_requests[0].number` (GitHub only carries a conclusion
+    once the run completes)
 
-### 5.4 Fallback when an anchor is stale
+(`workflow_run` with other conclusions such as `success`, and failures carrying
+a number, are anchored normally.)
+
+### 5.6 Fallback when an anchor is stale
 
 - If the reply fails (root message recalled/deleted, …) → delete the anchor →
   post one new root message → store the new `message_id` as the anchor (a single

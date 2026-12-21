@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildMessage, describeEvent, eventThreading } from "../src/render";
+import { buildMessage, describeEvent, eventThreading, eventTopicNumber } from "../src/render";
 
 const REPO = "niuda-dev-hub/notify-router";
 
@@ -183,5 +183,62 @@ describe("buildMessage threading fields", () => {
     });
     expect(message.threadKind).toBe("pull_request:ready_for_review");
     expect(message.needsAction).toBe(true);
+  });
+
+  it("carries the issue/PR number so every event of it shares one topic", () => {
+    expect(render("pull_request", "opened", { pull_request: { number: 42 } }).topicNumber).toBe(42);
+    expect(render("issues", "assigned", { issue: { number: 23 } }).topicNumber).toBe(23);
+    expect(
+      render("issue_comment", "created", { issue: { number: 23 }, comment: { html_url: "u" } })
+        .topicNumber,
+    ).toBe(23);
+    expect(
+      render("pull_request_review", "submitted", {
+        pull_request: { number: 42 },
+        review: { state: "approved", html_url: "u" },
+      }).topicNumber,
+    ).toBe(42);
+    expect(
+      render("workflow_run", "completed", {
+        workflow_run: { conclusion: "failure", pull_requests: [{ number: 42 }] },
+      }).topicNumber,
+    ).toBe(42);
+    expect(
+      render("workflow_run", "completed", { workflow_run: { conclusion: "failure" } }).topicNumber,
+    ).toBeUndefined();
+    expect(render("release", "published", { release: { tag_name: "v1" } }).topicNumber).toBeUndefined();
+    expect(render("push", undefined, { ref: "refs/heads/main" }).topicNumber).toBeUndefined();
+  });
+});
+
+describe("eventTopicNumber", () => {
+  it("reads the number from the payload of every numbered event", () => {
+    expect(eventTopicNumber("pull_request", { pull_request: { number: 42 } })).toBe(42);
+    expect(eventTopicNumber("pull_request", { number: 42 })).toBe(42);
+    expect(eventTopicNumber("issues", { issue: { number: 23 } })).toBe(23);
+    expect(eventTopicNumber("issue_comment", { issue: { number: 23 } })).toBe(23);
+    expect(eventTopicNumber("pull_request_review", { pull_request: { number: 42 } })).toBe(42);
+    expect(
+      eventTopicNumber("workflow_run", { workflow_run: { pull_requests: [{ number: 42 }] } }),
+    ).toBe(42);
+    expect(eventTopicNumber("workflow_run", { workflow_run: { pull_requests: [] } })).toBeUndefined();
+    expect(eventTopicNumber("workflow_run", { workflow_run: {} })).toBeUndefined();
+    expect(eventTopicNumber("release", { release: { tag_name: "v1" } })).toBeUndefined();
+    expect(eventTopicNumber("push", { ref: "refs/heads/main" })).toBeUndefined();
+    expect(eventTopicNumber("watch", { action: "started" })).toBeUndefined();
+  });
+
+  it("ignores missing, non-numeric and non-positive numbers", () => {
+    expect(eventTopicNumber("pull_request", { pull_request: {} })).toBeUndefined();
+    expect(eventTopicNumber("pull_request", { pull_request: { number: "42" } })).toBeUndefined();
+    expect(eventTopicNumber("issues", { issue: { number: 0 } })).toBeUndefined();
+    expect(eventTopicNumber("issues", { issue: { number: -3 } })).toBeUndefined();
+    expect(eventTopicNumber("issues", { issue: { number: 2.5 } })).toBeUndefined();
+  });
+
+  it("exposes the number through eventThreading and describeEvent", () => {
+    const payload = { pull_request: { number: 42, title: "Add retry backoff" } };
+    expect(eventThreading("pull_request", "ready_for_review", payload).topicNumber).toBe(42);
+    expect(describeEvent("pull_request", "ready_for_review", payload).topicNumber).toBe(42);
   });
 });

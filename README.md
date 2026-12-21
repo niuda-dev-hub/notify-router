@@ -35,7 +35,7 @@ GitHub 不会自动重发失败的 webhook，免费的 Actions 分钟也会用�
 - **规则存 D1，带版本历史**：路由规则和 @ 人映射存在 D1 的 `config` 表（单行，`id = 1`），每次保存追加一行到 `config_revisions`。`ROUTES_JSON` secret 只在 D1 还没有配置时回落；`routes.example.json` 只是假 ID 模板，运行时不会加载。
 - **管理 API + 管理页**：`/api/config`（GET/PUT）、`/api/revisions`、`/api/revisions/{id}`、`/api/github/token`、`/api/github/status`、`/api/github/repos`、`/api/github/labels`、`/api/github/webhook-secret`、`/api/feishu/chats`、`/api/feishu/roster`、`/api/feishu/credentials`、`/api/feishu/status`，用 `Authorization: Bearer <ADMIN_TOKEN>` 鉴权；`/` 是托管在 Workers 静态资源上的中文管理页：配置并验证 GitHub token（含 Webhook Payload URL 与 secret 生成/保存）→ 配置并验证飞书接入（App ID / App Secret，下方群名册 / 花名册 / @ 人回落）→ 单列仓库列表 → 折叠式仓库卡片（每张卡里逐条规则可展开编辑名称 / 事件 / 动作 / 过滤条件 / @人 / 渠道，含「添加规则」预设与「应用到全部」）→ 保存，下方折叠整份 JSON 与历史版本。GitHub token、Webhook secret、飞书 App 凭据只存 D1 `settings` 表，接口只回尾号（`last4` / `secret_last4`）。
 - **强校验**：配置解析严格（D1、secret、API 走同一套校验器），未知过滤键、空数组、空字符串、不可能命中的过滤条件都会报错并给出字段路径，不会静默放宽成无条件匹配。
-- **飞书话题锚定**：同一「群 × 仓库 × 事件类型」的后续消息回复在首条消息的话题下；需要人处理的事件（`ready_for_review`、审核被撤销、CI 失败/超时）每次开新话题。
+- **飞书话题锚定**：同一「群 × 仓库 × Issue/PR 单号」的所有通知（opened / assigned / 评论 / 复核 / CI / merged / closed）都回复进该单的第一个话题；`ready_for_review`、审核被撤销、带单号的 CI 失败也落进该单话题。没有单号的事件（release、push、无关联 PR 的 CI）沿用「群 × 仓库 × 事件类型」口径，其中需要人处理的仍每次开新话题。
 - **@ 人**：`mention` 支持 `actor` / `author` / `assignee` / `reviewer` 和固定 GitHub login，按渠道映射到飞书 open_id / Telegram username；映射不到时回落 `mentions.default`。
 - **多通道**：飞书自建应用（`post` 富文本 + 真实 `at`）、Telegram（HTML）、通用 webhook（JSON，可选 HMAC 签名）。
 - **零运行时依赖**：`npm run build` 产出单文件 `dist/worker.mjs`，可直接走 Workers REST API 上传。

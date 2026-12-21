@@ -230,7 +230,7 @@ describe("retryOutbox", () => {
     expect(row).toMatchObject({ status: "sent", attempts: 1 });
   });
 
-  it("anchors immediate sends per chat+repo+kind: second delivery replies under the first root", async () => {
+  it("anchors immediate sends per chat+repo+issue/PR number: second delivery replies under the first root", async () => {
     const env = makeEnv();
     const calls = mockChannels();
 
@@ -251,7 +251,7 @@ describe("retryOutbox", () => {
     expect(anchors.results[0]).toMatchObject({
       channel: "feishu",
       target: "oc_test_chat",
-      thread_key: "niuda-dev-hub/notify-router#pull_request:opened",
+      thread_key: "niuda-dev-hub/notify-router#42",
       root_message_id: "om_1",
     });
   });

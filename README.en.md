@@ -68,10 +68,13 @@ and audit, `outbox` for retries) instead of relying on GitHub. Deliberately
   filters that can never match are rejected with the field path (D1, secret and
   API share one validator) — an invalid filter can never silently widen a rule
   into an unconditional match.
-- **Feishu topic anchoring**: later messages for the same chat × repository ×
-  event kind reply under the first message's topic; action-needed events
-  (`ready_for_review`, dismissed review, CI failure/timed_out) always open a
-  brand-new topic.
+- **Feishu topic anchoring**: every notification about one chat × repository ×
+  issue/PR number (`opened` / `assigned` / comments / reviews / CI / `merged` /
+  `closed`) replies under that item's first message's topic; `ready_for_review`,
+  dismissed reviews and CI failures that carry a PR number land in that topic
+  too. Events without a number (release, push, CI with no linked PR) keep the
+  chat × repository × event-kind rule, and the action-needed ones among them
+  still open a brand-new topic.
 - **@ mentions**: `mention` supports `actor` / `author` / `assignee` / `reviewer`
   and fixed GitHub logins, mapped per channel to Feishu open_id / Telegram
   username; unmapped logins fall back to `mentions.default`.
