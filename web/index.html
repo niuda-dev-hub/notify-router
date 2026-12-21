@@ -99,19 +99,17 @@
   tr.rev-row { cursor: pointer; }
   tr.rev-row:hover { background: #f0f6ff; }
   .repo-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-    gap: 4px 12px;
-    max-height: 300px;
+    display: block;
+    max-height: 360px;
     overflow: auto;
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 8px;
     background: #fff;
   }
-  .repo-item { display: flex; gap: 6px; align-items: center; font-size: 13px; min-width: 0; }
-  .repo-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .repo-item .desc { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .repo-item { display: flex; gap: 6px; align-items: flex-start; font-size: 13px; min-width: 0; padding: 4px 0; }
+  .repo-item code { white-space: normal; word-break: break-all; text-overflow: clip; overflow: visible; }
+  .repo-item .desc { color: var(--muted); white-space: normal; word-break: break-word; }
   .badge {
     display: inline-block;
     font-size: 11px;
@@ -138,6 +136,14 @@
   .channel-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .channel-row select, .channel-row input { flex: 1 1 200px; }
   .card-actions { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  details.rule { border: 1px solid var(--border); border-radius: 6px; margin: 8px 0; background: #fff; }
+  details.rule > summary { padding: 8px 12px; cursor: pointer; font-size: 13px; }
+  details.rule .rule-body { padding: 4px 12px 12px; }
+  .rule .field-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0; font-size: 13px; }
+  .rule .field-row > label { min-width: 120px; color: var(--muted); }
+  .chip { display: inline-flex; align-items: center; gap: 4px; background: var(--code-bg); border-radius: 4px; padding: 1px 6px; font-size: 12px; }
+  .chip button { padding: 0 4px; background: transparent; border: none; color: var(--danger); font-size: 12px; }
+  .mini-input { flex: 0 1 150px; min-width: 80px; }
   details.advanced > summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
   .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
   .grid-2 { display: grid; grid-template-columns: 1fr; gap: 10px; }
@@ -193,6 +199,16 @@
     <div id="feishu-status" class="msg"></div>
     <div id="feishu-msg" class="msg"></div>
     <div class="hint">保存前会用这组凭据实时换 tenant token 并试列一次群；成功后存 D1 settings（feishu_app_id / feishu_app_secret），接口只回尾号。</div>
+    <div class="row" style="margin-top:12px;">
+      <button id="btn-reload-roster" class="secondary small" type="button">刷新名册</button>
+    </div>
+    <div class="section-title" style="margin-top:14px;">群名册</div>
+    <div id="roster-chats" class="meta">加载配置后自动拉取。</div>
+    <div class="section-title" style="margin-top:14px;">花名册</div>
+    <div id="roster-people" class="meta">加载配置后自动拉取。</div>
+    <div class="section-title" style="margin-top:14px;">@ 人回落（mentions.default）</div>
+    <div id="default-mentions" class="meta"></div>
+    <div id="roster-msg" class="msg"></div>
   </div>
 
   <div class="card">
@@ -205,6 +221,11 @@
 
   <div class="card">
     <h2>5. 仓库订阅卡片</h2>
+    <div class="row" style="margin-bottom:6px;">
+      <button id="btn-expand-all" class="secondary small" type="button">全部展开</button>
+      <button id="btn-collapse-all" class="secondary small" type="button">全部收起</button>
+      <span class="hint" style="margin:0;">卡片默认折叠；每条规则可单独展开编辑。</span>
+    </div>
     <div id="card-msg" class="msg"></div>
     <div id="cards" style="margin-top:10px;"><span class="empty">加载配置后在这里编辑仓库卡片。</span></div>
   </div>
@@ -222,7 +243,7 @@
   <div class="card">
     <details class="advanced" id="advanced-card">
       <summary>7. 高级模式（整份 JSON 与历史版本）</summary>
-      <p class="hint">mentions.logins / mentions.default 仍在这里编辑；保存前请确保 JSON 合法。</p>
+      <p class="hint">整份 JSON 仍可在这里直接编辑（mentions.logins / mentions.default 也可在「飞书接入」下的花名册与 @ 人回落里维护）；保存前请确保 JSON 合法。</p>
       <textarea id="advanced-json" spellcheck="false" placeholder='{"mentions": {...}, "routes": [...]}'></textarea>
       <div class="row" style="margin-top:10px;">
         <button id="btn-save-json" class="secondary">按 JSON 保存</button>
@@ -788,11 +809,307 @@
   global.NotifyRouterConfigModel = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
 </script>
+<script id="notify-router-rules-model">
+(function (global) {
+  "use strict";
+
+  var GITHUB_EVENTS = [
+    "pull_request", "issues", "workflow_run", "release", "issue_comment",
+    "pull_request_review", "pull_request_review_comment", "push", "label",
+    "check_run", "check_suite", "status", "milestone", "discussion", "create",
+    "delete", "deployment", "deployment_status", "workflow_job",
+  ];
+  var EVENT_ACTIONS = {
+    pull_request: ["opened", "reopened", "closed", "ready_for_review", "labeled", "unlabeled", "synchronize", "edited", "converted_to_draft"],
+    issues: ["opened", "reopened", "closed", "labeled", "unlabeled", "edited", "assigned"],
+    workflow_run: ["completed", "requested", "in_progress"],
+    release: ["published", "created", "prereleased", "edited", "deleted"],
+    issue_comment: ["created", "edited", "deleted"],
+    pull_request_review: ["submitted", "edited", "dismissed"],
+    check_run: ["completed", "created", "rerequested"],
+    check_suite: ["completed", "requested", "rerequested"],
+  };
+  var PRESETS = {
+    pr: { label: "PR", event: ["pull_request"], action: ["opened", "reopened", "ready_for_review", "closed"] },
+    issue: { label: "Issue", event: ["issues"], action: ["opened", "reopened", "closed"] },
+    ci: {
+      label: "CI 失败",
+      event: ["workflow_run"],
+      action: ["completed"],
+      filters: { conclusion: ["failure", "timed_out"] },
+    },
+    release: { label: "Release", event: ["release"], action: ["published"] },
+    label: {
+      label: "按标签 @人",
+      event: ["pull_request", "issues"],
+      action: ["labeled"],
+      filters: { changedLabel: [] },
+    },
+    custom: { label: "自定义", event: [], action: [] },
+  };
+  var FILTER_KEYS = ["conclusion", "branch", "draft", "reviewState", "changedLabel"];
+  var MENTION_KEYWORDS = ["actor", "author", "assignee", "reviewer"];
+  var CHANNEL_TYPES = ["feishu", "telegram", "webhook"];
+  var NEW_CHANNEL_TYPES = ["feishu"];
+
+  function clone(value) {
+    if (value === undefined) return undefined;
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function toArray(value) {
+    if (value === undefined || value === null) return undefined;
+    if (Array.isArray(value)) return value.slice();
+    if (typeof value === "string") return [value];
+    return undefined;
+  }
+
+  function normalizeRepos(raw) {
+    if (Array.isArray(raw)) return raw.slice();
+    if (typeof raw === "string") return [raw];
+    return [];
+  }
+
+  function cardTitle(repos) {
+    return repos.length === 1 ? String(repos[0]) : "多仓共用：" + repos.join(" / ");
+  }
+
+  function configToCards(config) {
+    var routes = config && Array.isArray(config.routes) ? config.routes : [];
+    var cards = [];
+    var byKey = {};
+    for (var i = 0; i < routes.length; i++) {
+      var route = routes[i];
+      if (!route || typeof route !== "object" || Array.isArray(route)) continue;
+      var match = route.match && typeof route.match === "object" ? route.match : {};
+      var repos = normalizeRepos(match.repo);
+      var key = JSON.stringify(repos);
+      if (!byKey[key]) {
+        byKey[key] = { repos: repos, title: cardTitle(repos), rules: [] };
+        cards.push(byKey[key]);
+      }
+      byKey[key].rules.push(clone(route));
+    }
+    return {
+      mentions: config && config.mentions !== undefined ? clone(config.mentions) : undefined,
+      cards: cards,
+    };
+  }
+
+  function cardsToConfig(model) {
+    var routes = [];
+    var cards = model && Array.isArray(model.cards) ? model.cards : [];
+    for (var i = 0; i < cards.length; i++) {
+      var rules = cards[i] && Array.isArray(cards[i].rules) ? cards[i].rules : [];
+      for (var r = 0; r < rules.length; r++) routes.push(clone(rules[r]));
+    }
+    var out = { routes: routes };
+    if (model && model.mentions !== undefined) out.mentions = clone(model.mentions);
+    return out;
+  }
+
+  function cardKey(card) {
+    return normalizeRepos(card && card.repos).join("|");
+  }
+
+  function newRule(presetKey, repos, channels) {
+    var preset = PRESETS[presetKey] || PRESETS.custom;
+    var rule = {
+      match: {
+        repo: normalizeRepos(repos),
+        event: preset.event.slice(),
+        action: preset.action.slice(),
+      },
+      channels: Array.isArray(channels) ? clone(channels) : [],
+    };
+    if (preset.filters) rule.match.filters = clone(preset.filters);
+    return rule;
+  }
+
+  function knownLoginSet(model) {
+    var known = {};
+    var logins = model && model.mentions && typeof model.mentions === "object" && !Array.isArray(model.mentions)
+      ? model.mentions.logins
+      : null;
+    if (logins && typeof logins === "object" && !Array.isArray(logins)) {
+      var keys = Object.keys(logins);
+      for (var k = 0; k < keys.length; k++) known[keys[k].toLowerCase()] = true;
+    }
+    return known;
+  }
+
+  function isKeyword(spec) {
+    return MENTION_KEYWORDS.indexOf(String(spec || "").trim().toLowerCase()) !== -1;
+  }
+
+  function validateCards(model) {
+    var errors = [];
+    var cards = model && Array.isArray(model.cards) ? model.cards : [];
+    var known = knownLoginSet(model);
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i] || {};
+      var repos = normalizeRepos(card.repos);
+      var title = card.title || cardTitle(repos);
+      if (repos.length === 0) errors.push("卡片 " + title + "：match.repo 不能为空");
+      var rules = Array.isArray(card.rules) ? card.rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        var rule = rules[r] || {};
+        var where = "卡片 " + title + " 第 " + (r + 1) + " 条规则：";
+        var match = rule.match && typeof rule.match === "object" ? rule.match : {};
+
+        var events = toArray(match.event);
+        if (!events || events.length === 0) errors.push(where + "match.event 不能为空");
+        var eventsList = events || [];
+        var actions = toArray(match.action) || [];
+
+        var filters = match.filters;
+        if (filters !== undefined) {
+          if (!filters || typeof filters !== "object" || Array.isArray(filters)) {
+            errors.push(where + "match.filters 必须是对象");
+          } else {
+            var keys = Object.keys(filters);
+            for (var fk = 0; fk < keys.length; fk++) {
+              if (FILTER_KEYS.indexOf(keys[fk]) === -1) {
+                errors.push(where + "match.filters." + keys[fk] + " 不是受支持的过滤条件");
+              }
+            }
+            if (filters.draft !== undefined && typeof filters.draft !== "boolean") {
+              errors.push(where + "match.filters.draft 必须是布尔值");
+            }
+            var listKeys = ["conclusion", "branch", "reviewState", "changedLabel"];
+            for (var lk = 0; lk < listKeys.length; lk++) {
+              var key = listKeys[lk];
+              if (filters[key] === undefined) continue;
+              var list = toArray(filters[key]);
+              if (!list) {
+                errors.push(where + "match.filters." + key + " 必须是字符串数组");
+                continue;
+              }
+              for (var li = 0; li < list.length; li++) {
+                if (typeof list[li] !== "string" || list[li].trim().length === 0) {
+                  errors.push(where + "match.filters." + key + " 不能包含空字符串");
+                  break;
+                }
+              }
+            }
+            if (filters.reviewState !== undefined) {
+              if (!eventsList.some(function (e) { return e === "pull_request_review"; })) {
+                errors.push(where + "match.filters.reviewState 要求 match.event 包含 pull_request_review");
+              }
+            }
+            if (filters.changedLabel !== undefined) {
+              var labelEvents = eventsList.some(function (e) { return e === "issues" || e === "pull_request"; });
+              if (!labelEvents) {
+                errors.push(where + "match.filters.changedLabel 要求 match.event 包含 issues 或 pull_request");
+              }
+              if (actions.length > 0 && !actions.some(function (a) { return a === "labeled" || a === "unlabeled"; })) {
+                errors.push(where + "match.filters.changedLabel 要求 match.action 为空或包含 labeled / unlabeled");
+              }
+            }
+          }
+        }
+
+        var channels = Array.isArray(rule.channels) ? rule.channels : [];
+        if (channels.length === 0) errors.push(where + "channels 不能为空");
+        for (var c = 0; c < channels.length; c++) {
+          var ch = channels[c] || {};
+          if (CHANNEL_TYPES.indexOf(ch.type) === -1) {
+            errors.push(where + "第 " + (c + 1) + " 个渠道 type 无效（可选 " + CHANNEL_TYPES.join(", ") + "）");
+          }
+          if (typeof ch.target !== "string" || ch.target.trim().length === 0) {
+            errors.push(where + "第 " + (c + 1) + " 个渠道 target 不能为空");
+          }
+        }
+
+        if (rule.mention !== undefined) {
+          var mentions = toArray(rule.mention);
+          if (!mentions) {
+            errors.push(where + "mention 必须是字符串或字符串数组");
+          } else {
+            for (var m = 0; m < mentions.length; m++) {
+              var spec = typeof mentions[m] === "string" ? mentions[m].trim() : "";
+              if (!spec) continue;
+              if (isKeyword(spec)) continue;
+              if (!known[spec.toLowerCase()]) {
+                errors.push(where + "mention 的 " + spec + " 缺少 @ 映射（mentions.logins）");
+              }
+            }
+          }
+        }
+      }
+    }
+    return errors;
+  }
+
+  function unknownMentionLogins(model) {
+    var known = knownLoginSet(model);
+    var missing = [];
+    var seen = {};
+    var cards = model && Array.isArray(model.cards) ? model.cards : [];
+    for (var i = 0; i < cards.length; i++) {
+      var rules = cards[i] && Array.isArray(cards[i].rules) ? cards[i].rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        var mentions = toArray(rules[r] && rules[r].mention) || [];
+        for (var m = 0; m < mentions.length; m++) {
+          var spec = typeof mentions[m] === "string" ? mentions[m].trim() : "";
+          if (!spec) continue;
+          var lower = spec.toLowerCase();
+          if (isKeyword(spec)) continue;
+          if (known[lower]) continue;
+          if (seen[lower]) continue;
+          seen[lower] = true;
+          missing.push(spec);
+        }
+      }
+    }
+    return missing;
+  }
+
+  function applyToAll(model, cardIndex) {
+    if (!model || !Array.isArray(model.cards)) return model;
+    var source = model.cards[cardIndex];
+    if (!source || !Array.isArray(source.rules) || source.rules.length === 0) return model;
+    var first = source.rules[0];
+    var channels = Array.isArray(first.channels) ? clone(first.channels) : [];
+    var hasMention = first.mention !== undefined;
+    var mention = hasMention ? clone(first.mention) : undefined;
+    for (var i = 0; i < model.cards.length; i++) {
+      if (i === cardIndex) continue;
+      var rules = model.cards[i] && Array.isArray(model.cards[i].rules) ? model.cards[i].rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        rules[r].channels = clone(channels);
+        if (hasMention) rules[r].mention = clone(mention);
+        else delete rules[r].mention;
+      }
+    }
+    return model;
+  }
+
+  var api = {
+    GITHUB_EVENTS: GITHUB_EVENTS,
+    EVENT_ACTIONS: EVENT_ACTIONS,
+    PRESETS: PRESETS,
+    FILTER_KEYS: FILTER_KEYS,
+    MENTION_KEYWORDS: MENTION_KEYWORDS,
+    CHANNEL_TYPES: CHANNEL_TYPES,
+    NEW_CHANNEL_TYPES: NEW_CHANNEL_TYPES,
+    configToCards: configToCards,
+    cardsToConfig: cardsToConfig,
+    cardKey: cardKey,
+    newRule: newRule,
+    validateCards: validateCards,
+    unknownMentionLogins: unknownMentionLogins,
+    applyToAll: applyToAll,
+  };
+
+  global.NotifyRouterRuleModel = api;
+})(typeof globalThis !== "undefined" ? globalThis : this);
+</script>
 <script>
 (function () {
   "use strict";
 
-  var Model = window.NotifyRouterConfigModel;
+  var Model = window.NotifyRouterRuleModel;
   var TOKEN_KEY = "nr_ui_token";
 
   var state = {
@@ -806,6 +1123,12 @@
     reposError: "",
     chats: [],
     chatsError: "",
+    roster: { chats: [], people: [], errors: [] },
+    rosterLoaded: false,
+    rosterError: "",
+    openCards: {},
+    openRules: {},
+    labels: {},
     githubStatus: null,
     feishuStatus: null,
     revisions: [],
@@ -826,6 +1149,10 @@
   var feishuAppSecretInput = $("feishu-app-secret");
   var feishuStatusEl = $("feishu-status");
   var feishuMsg = $("feishu-msg");
+  var rosterChatsEl = $("roster-chats");
+  var rosterPeopleEl = $("roster-people");
+  var defaultMentionsEl = $("default-mentions");
+  var rosterMsg = $("roster-msg");
   var reposEl = $("repos");
   var repoSearch = $("repo-search");
   var cardsEl = $("cards");
@@ -899,6 +1226,9 @@
     if (result.data.error === "invalid_webhook_secret") {
       return "Webhook Secret 无效" + (result.data.message ? "：" + result.data.message : "");
     }
+    if (result.data.error === "invalid_repo") return "仓库名不合法（需 owner/name）";
+    if (result.data.error === "github_token_not_configured") return "尚未配置 GitHub token";
+    if (result.data.error === "feishu_app_not_configured") return "尚未配置飞书应用凭据";
     if (result.data.message) return result.data.message;
     return result.data.error ? String(result.data.error) : "HTTP " + result.status;
   }
@@ -910,6 +1240,24 @@
       el = el.parentElement;
     }
     return null;
+  }
+
+  function parseList(raw) {
+    var parts = String(raw || "").split(/[\s,，]+/);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (p && out.indexOf(p) === -1) out.push(p);
+    }
+    return out;
+  }
+
+  function indexOfSpec(list, spec) {
+    var lower = String(spec || "").toLowerCase();
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i]).toLowerCase() === lower) return i;
+    }
+    return -1;
   }
 
   function renderMeta(source, updatedAt) {
@@ -972,6 +1320,29 @@
     }
   }
 
+  function cardRepos(card) {
+    if (!card) return [];
+    if (Array.isArray(card.repos)) return card.repos.slice();
+    return [];
+  }
+
+  function cardTitle(card) {
+    var repos = cardRepos(card);
+    return repos.length === 1 ? String(repos[0]) : "多仓共用：" + repos.join(" / ");
+  }
+
+  function cardKeyOf(card) {
+    return cardRepos(card).join("|");
+  }
+
+  function repoSubscribed(repo) {
+    var cards = state.model && Array.isArray(state.model.cards) ? state.model.cards : [];
+    for (var i = 0; i < cards.length; i++) {
+      if (cardRepos(cards[i]).indexOf(repo) !== -1) return true;
+    }
+    return false;
+  }
+
   function renderRepoList() {
     if (!state.model) {
       reposEl.innerHTML = '<span class="empty">加载配置后查看仓库列表。</span>';
@@ -997,9 +1368,6 @@
       reposEl.innerHTML = '<span class="empty">没有可见的仓库。</span>';
       return;
     }
-    var cardRepos = {};
-    var cards = state.model.cards || [];
-    for (var c = 0; c < cards.length; c++) cardRepos[cards[c].repo] = true;
     var q = String(repoSearch.value || "").trim().toLowerCase();
     var html = '<div class="repo-list">';
     var shown = 0;
@@ -1008,7 +1376,7 @@
       var hay = (String(r.full_name || "") + " " + String(r.description || "")).toLowerCase();
       if (q && hay.indexOf(q) === -1) continue;
       shown += 1;
-      var checked = cardRepos[r.full_name] ? " checked" : "";
+      var checked = repoSubscribed(r.full_name) ? " checked" : "";
       var badges = "";
       if (r.private) badges += ' <span class="badge">private</span>';
       if (r.archived) badges += ' <span class="badge warn">archived</span>';
@@ -1018,64 +1386,6 @@
     html += "</div>";
     if (shown === 0) html += '<div class="empty" style="margin-top:6px;">没有匹配搜索的仓库。</div>';
     reposEl.innerHTML = html;
-  }
-
-  function isKeyword(spec) {
-    return Model.MENTION_KEYWORDS.indexOf(String(spec || "").toLowerCase()) !== -1;
-  }
-
-  function hasKeyword(card, kw) {
-    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
-    for (var i = 0; i < specs.length; i++) {
-      if (String(specs[i]).toLowerCase() === kw) return true;
-    }
-    return false;
-  }
-
-  function currentKeywords(card) {
-    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
-    var out = [];
-    for (var i = 0; i < specs.length; i++) {
-      if (isKeyword(specs[i])) out.push(String(specs[i]).trim());
-    }
-    return out;
-  }
-
-  function fixedSpecs(card) {
-    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs : [];
-    var out = [];
-    for (var i = 0; i < specs.length; i++) {
-      if (!isKeyword(specs[i]) && String(specs[i]).trim()) out.push(String(specs[i]).trim());
-    }
-    return out;
-  }
-
-  function parseFixed(raw) {
-    var parts = String(raw || "").split(/[\s,，]+/);
-    var out = [];
-    for (var i = 0; i < parts.length; i++) {
-      var p = parts[i].trim();
-      if (p && out.indexOf(p) === -1) out.push(p);
-    }
-    return out;
-  }
-
-  function setKeyword(card, kw, on) {
-    var specs = Array.isArray(card.mentionSpecs) ? card.mentionSpecs.slice() : [];
-    var lower = kw.toLowerCase();
-    specs = specs.filter(function (s) { return String(s).toLowerCase() !== lower; });
-    if (on) specs.push(kw);
-    var keywords = [];
-    var fixed = [];
-    for (var i = 0; i < specs.length; i++) {
-      if (isKeyword(specs[i])) keywords.push(String(specs[i]).trim());
-      else if (String(specs[i]).trim()) fixed.push(String(specs[i]).trim());
-    }
-    var order = ["author", "assignee", "reviewer", "actor"];
-    keywords.sort(function (a, b) {
-      return order.indexOf(a.toLowerCase()) - order.indexOf(b.toLowerCase());
-    });
-    card.mentionSpecs = keywords.concat(fixed);
   }
 
   function channelRowHtml(card, ci, ch) {
@@ -1124,73 +1434,259 @@
       + "</div>";
   }
 
+  function channelLabel(ch) {
+    if (!ch) return "(未设置）";
+    if (ch.type === "feishu") {
+      var chats = Array.isArray(state.chats) ? state.chats : [];
+      for (var i = 0; i < chats.length; i++) {
+        if (chats[i] && chats[i].chat_id === ch.target) return chats[i].name || ch.target;
+      }
+    }
+    return ch.target || "(未设置）";
+  }
+
+  function ruleSummary(rule) {
+    var match = rule && rule.match && typeof rule.match === "object" ? rule.match : {};
+    var events = Array.isArray(match.event) ? match.event : [];
+    var actions = Array.isArray(match.action) ? match.action : [];
+    var channels = Array.isArray(rule && rule.channels) ? rule.channels : [];
+    var evText = events.length ? events.join(" / ") : "未设事件";
+    var acText = actions.length ? actions.join(" / ") : "任意动作";
+    var targets = [];
+    for (var i = 0; i < channels.length; i++) targets.push(channelLabel(channels[i]));
+    var chText = targets.length ? targets.join("、") : "未设置渠道";
+    var mention = Array.isArray(rule && rule.mention) && rule.mention.length
+      ? "（@ " + rule.mention.join(", ") + "）"
+      : "（不 @人）";
+    return escapeHtml(evText + " · " + acText + " → " + chText) + escapeHtml(mention);
+  }
+
+  function cardSummaryHtml(card) {
+    var rules = Array.isArray(card && card.rules) ? card.rules : [];
+    var seen = {};
+    var channelCount = 0;
+    var hasMention = false;
+    for (var r = 0; r < rules.length; r++) {
+      var channels = Array.isArray(rules[r] && rules[r].channels) ? rules[r].channels : [];
+      for (var c = 0; c < channels.length; c++) {
+        var ch = channels[c] || {};
+        var key = String(ch.type || "") + ":" + String(ch.target || "");
+        if (!seen[key]) {
+          seen[key] = true;
+          channelCount += 1;
+        }
+      }
+      if (Array.isArray(rules[r] && rules[r].mention) && rules[r].mention.length > 0) hasMention = true;
+    }
+    return "<code>" + escapeHtml(cardTitle(card)) + "</code> · " + rules.length + " 条规则 · "
+      + channelCount + " 个渠道 · " + (hasMention ? "@人" : "不 @人");
+  }
+
+  function filterValue(filters, key, fallback) {
+    if (!filters || typeof filters !== "object" || Array.isArray(filters)) return fallback;
+    var value = filters[key];
+    return value === undefined ? fallback : value;
+  }
+
+  function loginKeys() {
+    var mentions = state.model && state.model.mentions;
+    var logins = mentions && typeof mentions === "object" ? mentions.logins : null;
+    if (!logins || typeof logins !== "object" || Array.isArray(logins)) return [];
+    return Object.keys(logins);
+  }
+
+  function loginName(key, value) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      var f = value.feishu;
+      if (f && typeof f === "object" && typeof f.name === "string" && f.name) return f.name;
+    }
+    return key;
+  }
+
+  function ruleHtml(card, ci, ri, rule) {
+    var ck = cardKeyOf(card);
+    var ruleKey = ck + "#" + ri;
+    var open = state.openRules[ruleKey] ? " open" : "";
+    var match = rule && rule.match && typeof rule.match === "object" ? rule.match : {};
+    var events = Array.isArray(match.event) ? match.event : [];
+    var actions = Array.isArray(match.action) ? match.action : [];
+    var filters = match.filters && typeof match.filters === "object" && !Array.isArray(match.filters) ? match.filters : {};
+    var channels = Array.isArray(rule && rule.channels) ? rule.channels : [];
+    var mention = Array.isArray(rule && rule.mention) ? rule.mention : [];
+    var mentionOn = !!(rule && Array.isArray(rule.mention));
+
+    var html = '<details class="rule"' + open + ' data-card-index="' + ci + '" data-rule-index="' + ri + '">';
+    html += "<summary>" + ruleSummary(rule) + "</summary>";
+    html += '<div class="rule-body">';
+
+    html += '<div class="field-row"><label>名称</label>'
+      + '<input type="text" data-field="rule-name" value="' + escapeHtml(rule && typeof rule.name === "string" ? rule.name : "") + '" placeholder="规则名称（可空）"></div>';
+
+    html += '<div class="section-title">通知类型（事件 / 动作）</div>';
+    html += '<div class="field-row"><label>事件</label><span>';
+    if (!events.length) html += '<span class="empty">未选择事件（保存会报错）。</span>';
+    for (var e = 0; e < events.length; e++) {
+      html += '<span class="chip">' + escapeHtml(events[e])
+        + ' <button type="button" data-action="remove-event" data-event="' + escapeHtml(events[e]) + '" title="移除事件">×</button></span> ';
+    }
+    html += '</span></div>';
+    html += '<div class="field-row"><label>添加事件</label><select data-field="add-event"><option value="">添加事件…</option>';
+    for (var ge = 0; ge < Model.GITHUB_EVENTS.length; ge++) {
+      var ev = Model.GITHUB_EVENTS[ge];
+      if (events.indexOf(ev) !== -1) continue;
+      html += '<option value="' + escapeHtml(ev) + '">' + escapeHtml(ev) + "</option>";
+    }
+    html += "</select></div>";
+
+    var actionOptions = [];
+    var actionDlId = "rule-actions-" + ci + "-" + ri;
+    for (var ax = 0; ax < events.length; ax++) {
+      var list = Model.EVENT_ACTIONS[events[ax]] || [];
+      for (var li = 0; li < list.length; li++) {
+        if (actionOptions.indexOf(list[li]) === -1) actionOptions.push(list[li]);
+      }
+    }
+    html += '<div class="field-row"><label>动作</label>'
+      + '<input type="text" data-field="rule-action" list="' + actionDlId + '" value="' + escapeHtml(actions.join(" "))
+      + '" placeholder="空格/逗号分隔，空 = 任意动作">'
+      + '<datalist id="' + actionDlId + '">';
+    for (var ao = 0; ao < actionOptions.length; ao++) {
+      html += '<option value="' + escapeHtml(actionOptions[ao]) + '"></option>';
+    }
+    html += "</datalist></div>";
+
+    html += '<div class="section-title">过滤条件</div>';
+    var conclusionVal = Array.isArray(filters.conclusion) ? filters.conclusion.join(", ") : "";
+    var branchVal = Array.isArray(filters.branch) ? filters.branch.join(", ") : "";
+    var reviewVal = Array.isArray(filters.reviewState) ? filters.reviewState.join(", ") : "";
+    var labelVal = Array.isArray(filters.changedLabel) ? filters.changedLabel.join(", ") : "";
+    html += '<div class="field-row"><label>conclusion</label><input type="text" data-field="filter-conclusion" value="'
+      + escapeHtml(conclusionVal) + '" placeholder="如 failure, timed_out"></div>';
+    html += '<div class="field-row"><label>branch</label><input type="text" data-field="filter-branch" value="'
+      + escapeHtml(branchVal) + '" placeholder="如 main, release/*"></div>';
+    html += '<div class="field-row"><label>draft</label><select data-field="filter-draft">'
+      + '<option value=""' + (filters.draft === undefined ? " selected" : "") + ">不限</option>"
+      + '<option value="true"' + (filters.draft === true ? " selected" : "") + ">true（仅草稿 PR）</option>"
+      + '<option value="false"' + (filters.draft === false ? " selected" : "") + ">false（仅非草稿 PR）</option>"
+      + "</select></div>";
+    html += '<div class="field-row"><label>reviewState</label><input type="text" data-field="filter-reviewState" value="'
+      + escapeHtml(reviewVal) + '" placeholder="如 approved, changes_requested（需 pull_request_review）"></div>';
+    var labelDlId = "rule-labels-" + ci + "-" + ri;
+    var labelOptions = [];
+    var repos = cardRepos(card);
+    if (repos.length === 1 && Array.isArray(state.labels[repos[0]])) labelOptions = state.labels[repos[0]];
+    html += '<div class="field-row"><label>changedLabel</label><input type="text" data-field="filter-changedLabel" list="'
+      + labelDlId + '" value="' + escapeHtml(labelVal)
+      + '" placeholder="如 bug, ready（仅 issues/pull_request 的 labeled/unlabeled 动作生效）">'
+      + '<datalist id="' + labelDlId + '">';
+    for (var lo = 0; lo < labelOptions.length; lo++) {
+      html += '<option value="' + escapeHtml(labelOptions[lo]) + '"></option>';
+    }
+    html += "</datalist></div>";
+    html += '<div class="hint">过滤条件留空 = 不设该键；保存时不写空数组。changedLabel 只在 issues / pull_request 的 labeled / unlabeled 动作生效。</div>';
+
+    html += '<div class="section-title"><label><input type="checkbox" data-field="mention-enabled"' + (mentionOn ? " checked" : "") + "> 是否需要 @人</label></div>";
+    if (mentionOn) {
+      html += '<div class="checks">';
+      for (var kw = 0; kw < Model.MENTION_KEYWORDS.length; kw++) {
+        var keyword = Model.MENTION_KEYWORDS[kw];
+        html += '<label><input type="checkbox" data-field="mention-keyword" data-spec="' + keyword + '"'
+          + (indexOfSpec(mention, keyword) !== -1 ? " checked" : "") + "> " + keyword + "</label>";
+      }
+      html += "</div>";
+      var logins = state.model && state.model.mentions && state.model.mentions.logins;
+      var keys = loginKeys();
+      if (keys.length) {
+        html += '<div class="checks" style="margin-top:6px;">';
+        for (var k = 0; k < keys.length; k++) {
+          var lk = keys[k];
+          html += '<label><input type="checkbox" data-field="mention-login" data-spec="' + escapeHtml(lk) + '"'
+            + (indexOfSpec(mention, lk) !== -1 ? " checked" : "") + "> "
+            + escapeHtml(loginName(lk, logins[lk]) + " · " + lk) + "</label>";
+        }
+        html += "</div>";
+      } else {
+        html += '<div class="hint">mentions.logins 还是空的：先在「飞书接入 → 花名册」里绑定 @ 键。</div>';
+      }
+      for (var mi = 0; mi < mention.length; mi++) {
+        var spec = mention[mi];
+        if (Model.MENTION_KEYWORDS.indexOf(String(spec).toLowerCase()) !== -1) continue;
+        if (indexOfSpec(keys, spec) !== -1) continue;
+        html += '<div class="hint">未在 mentions.logins 里的固定登录名：<code>' + escapeHtml(spec)
+          + '</code> <button type="button" class="secondary small danger" data-action="remove-mention-spec" data-spec="'
+          + escapeHtml(spec) + '">移除</button></div>';
+      }
+    }
+
+    html += '<div class="section-title">通知渠道 <span class="muted">（可多个）</span></div><div class="channels">';
+    if (!channels.length) html += '<div class="empty">还没有渠道，请点「添加渠道」。</div>';
+    for (var ci2 = 0; ci2 < channels.length; ci2++) {
+      html += channelRowHtml(rule, ci2, channels[ci2]);
+    }
+    html += "</div>";
+    html += '<button type="button" class="secondary small" data-action="add-channel">添加渠道</button>';
+    if (state.chatsError) {
+      html += '<div class="msg err small">飞书群列表加载失败（' + escapeHtml(state.chatsError) + "），飞书 target 可手填 chat_id。</div>";
+    }
+
+    html += '<div class="row" style="margin-top:12px;">';
+    html += '<button type="button" class="secondary small danger" data-action="delete-rule">删除这条规则</button>';
+    html += "</div>";
+    html += "</div></details>";
+    return html;
+  }
+
   function renderCards() {
     if (!state.model) {
       cardsEl.innerHTML = '<span class="empty">加载配置后在这里编辑仓库卡片。</span>';
+      renderRoster();
       return;
     }
     var cards = state.model.cards || [];
     if (!cards.length) {
       cardsEl.innerHTML = '<span class="empty">还没有订阅的仓库。勾选上方仓库列表添加卡片。</span>';
+      renderRoster();
       return;
     }
     var html = "";
-    var mentionLabels = { author: "作者 author", assignee: "负责人 assignee", reviewer: "评审人 reviewer", actor: "操作者 actor" };
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i] || {};
-      var repo = card.repo || "";
-      html += '<details class="card repo-card" open data-card-index="' + i + '">';
-      html += '<summary><code>' + escapeHtml(repo) + "</code></summary>";
+      var key = cardKeyOf(card);
+      var open = state.openCards[key] ? " open" : "";
+      html += '<details class="card repo-card"' + open + ' data-card-index="' + i + '" data-card-key="' + escapeHtml(key) + '">';
+      html += "<summary>" + cardSummaryHtml(card) + "</summary>";
       html += '<div class="card-body">';
 
-      html += '<div class="section-title">通知类型</div><div class="checks">';
-      for (var t = 0; t < Model.TYPE_ORDER.length; t++) {
-        var type = Model.TYPE_ORDER[t];
-        var checked = card.types && card.types[type] ? " checked" : "";
-        html += '<label><input type="checkbox" data-field="type" data-type="' + type + '"' + checked + "> "
-          + escapeHtml(Model.TYPES[type].label) + "</label>";
-      }
-      html += "</div>";
+      html += '<div class="section-title">仓库</div>';
+      html += '<div class="row"><input type="text" data-field="card-repos" value="'
+        + escapeHtml(cardRepos(card).join(" "))
+        + '" placeholder="owner/name owner2/name（空格或逗号分隔；同一卡片共用规则）"></div>';
+      html += '<div class="hint">修改仓库组后，卡片内每条规则的 match.repo 会同步更新；卡片 key 随保存重算。</div>';
 
-      html += '<div class="section-title">通知渠道 <span class="muted">（可多个）</span></div><div class="channels">';
-      var channels = Array.isArray(card.channels) ? card.channels : [];
-      if (!channels.length) html += '<div class="empty">还没有渠道，请点「添加渠道」。</div>';
-      for (var ci = 0; ci < channels.length; ci++) {
-        html += channelRowHtml(card, ci, channels[ci]);
+      var rules = Array.isArray(card.rules) ? card.rules : [];
+      if (!rules.length) {
+        html += '<div class="empty" style="margin:10px 0;">这张卡片还没有规则，点下方「添加规则」选择预设。</div>';
       }
-      html += "</div>";
-      html += '<button type="button" class="secondary small" data-action="add-channel">添加渠道</button>';
-      if (state.chatsError) {
-        html += '<div class="msg err small">飞书群列表加载失败（' + escapeHtml(state.chatsError) + "），飞书 target 可手填 chat_id。</div>";
-      }
-
-      html += '<div class="section-title"><label><input type="checkbox" data-field="mention-toggle"'
-        + (card.mentionEnabled ? " checked" : "") + "> 是否需要 @人</label></div>";
-      if (card.mentionEnabled) {
-        html += '<div class="checks">';
-        var kws = ["author", "assignee", "reviewer", "actor"];
-        for (var k = 0; k < kws.length; k++) {
-          var kw = kws[k];
-          html += '<label><input type="checkbox" data-field="mention-keyword" data-spec="' + kw + '"'
-            + (hasKeyword(card, kw) ? " checked" : "") + "> " + mentionLabels[kw] + "</label>";
-        }
-        html += "</div>";
-        html += '<div class="row" style="margin-top:8px;"><input type="text" data-field="mention-fixed" value="'
-          + escapeHtml(fixedSpecs(card).join(" "))
-          + '" placeholder="指定 GitHub 登录名（空格/逗号分隔；须在 config.mentions.logins 里）"></div>';
-      }
-
-      if (Array.isArray(card.extraRoutes) && card.extraRoutes.length) {
-        html += '<div class="meta" style="margin-top:8px;">另有 ' + card.extraRoutes.length
-          + " 条高级规则（卡片未表达，保存时原样保留）。</div>";
+      for (var r = 0; r < rules.length; r++) {
+        html += ruleHtml(card, i, r, rules[r]);
       }
 
       html += '<div class="row card-actions">';
-      html += '<button type="button" data-action="apply-all">应用到全部</button>';
-      html += '<button type="button" class="secondary danger" data-action="remove-card">取消订阅（移出卡片）</button>';
-      html += "</div></div></details>";
+      html += '<select data-field="preset-select" data-card-index="' + i + '">';
+      var presetOrder = ["pr", "issue", "ci", "release", "label", "custom"];
+      for (var p = 0; p < presetOrder.length; p++) {
+        var pk = presetOrder[p];
+        html += '<option value="' + pk + '">' + escapeHtml(Model.PRESETS[pk].label) + "</option>";
+      }
+      html += "</select>";
+      html += '<button type="button" data-action="add-rule" data-card-index="' + i + '">添加规则</button>';
+      html += '<button type="button" data-action="apply-all" data-card-index="' + i + '">应用到全部</button>';
+      html += '<button type="button" class="secondary danger" data-action="remove-card" data-card-index="' + i + '">取消订阅（移出卡片）</button>';
+      html += "</div>";
+      html += "</div></details>";
     }
     cardsEl.innerHTML = html;
+    renderRoster();
   }
 
   function renderAdvancedJson() {
@@ -1212,6 +1708,395 @@
       state.chatsError = String(err);
       renderCards();
     });
+  }
+
+  function rosterNameOf(openId) {
+    var people = state.roster && Array.isArray(state.roster.people) ? state.roster.people : [];
+    for (var i = 0; i < people.length; i++) {
+      if (people[i] && people[i].open_id === openId) return people[i].name || "";
+    }
+    return "";
+  }
+
+  function normalizeMentions() {
+    if (!state.model) return;
+    var mentions = state.model.mentions;
+    if (!mentions || typeof mentions !== "object" || Array.isArray(mentions)) return;
+    var logins = mentions.logins;
+    if (logins && typeof logins === "object" && !Array.isArray(logins)) {
+      var keys = Object.keys(logins);
+      for (var k = 0; k < keys.length; k++) {
+        var entry = logins[keys[k]];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        var f = entry.feishu;
+        if (typeof f === "string" && f.trim()) {
+          var id = f.trim();
+          entry.feishu = { id: id, name: rosterNameOf(id) || id };
+        } else if (f && typeof f === "object" && !Array.isArray(f) && typeof f.id === "string") {
+          var knownName = rosterNameOf(f.id);
+          if ((!f.name || f.name === f.id) && knownName) f.name = knownName;
+        }
+      }
+    }
+    var def = mentions.default;
+    if (def && typeof def === "object" && !Array.isArray(def) && def.feishu !== undefined) {
+      var raw = Array.isArray(def.feishu) ? def.feishu : [def.feishu];
+      var out = [];
+      for (var i = 0; i < raw.length; i++) {
+        var item = raw[i];
+        if (typeof item === "string" && item.trim()) {
+          var sid = item.trim();
+          out.push({ id: sid, name: rosterNameOf(sid) || sid });
+        } else if (item && typeof item === "object" && typeof item.id === "string" && item.id.trim()) {
+          var itemId = item.id.trim();
+          out.push({
+            id: itemId,
+            name: typeof item.name === "string" && item.name ? item.name : (rosterNameOf(itemId) || itemId),
+          });
+        }
+      }
+      def.feishu = out;
+    }
+  }
+
+  function loadRoster() {
+    api("GET", "/api/feishu/roster").then(function (res) {
+      state.rosterLoaded = true;
+      if (res.status !== 200) {
+        state.roster = { chats: [], people: [], errors: [] };
+        state.rosterError = describeError(res);
+      } else {
+        state.roster = {
+          chats: Array.isArray(res.data.chats) ? res.data.chats : [],
+          people: Array.isArray(res.data.people) ? res.data.people : [],
+          errors: Array.isArray(res.data.errors) ? res.data.errors : [],
+        };
+        state.rosterError = res.data.error ? String(res.data.error) : "";
+        normalizeMentions();
+      }
+      renderRoster();
+      renderCards();
+    }).catch(function (err) {
+      state.rosterLoaded = true;
+      state.roster = { chats: [], people: [], errors: [] };
+      state.rosterError = String(err);
+      renderRoster();
+    });
+  }
+
+  function chatReferenceCount(chatId) {
+    var cards = state.model && Array.isArray(state.model.cards) ? state.model.cards : [];
+    var count = 0;
+    for (var i = 0; i < cards.length; i++) {
+      var rules = Array.isArray(cards[i].rules) ? cards[i].rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        var channels = Array.isArray(rules[r].channels) ? rules[r].channels : [];
+        for (var c = 0; c < channels.length; c++) {
+          if (channels[c] && channels[c].target === chatId) {
+            count += 1;
+            break;
+          }
+        }
+      }
+    }
+    return count;
+  }
+
+  function renderRosterChats() {
+    if (!rosterChatsEl) return;
+    if (!state.rosterLoaded) {
+      rosterChatsEl.innerHTML = '<span class="empty">加载配置后自动拉取…</span>';
+      return;
+    }
+    if (state.rosterError) {
+      rosterChatsEl.innerHTML = '<div class="msg err">' + escapeHtml(state.rosterError) + "</div>";
+      return;
+    }
+    var chats = state.roster.chats || [];
+    if (!chats.length) {
+      rosterChatsEl.innerHTML = '<span class="empty">暂无群数据（保存并验证飞书凭据后重试）。</span>';
+      return;
+    }
+    var html = '<table><thead><tr><th>群名</th><th>chat_id</th><th>机器人</th><th>人</th><th>被规则引用</th></tr></thead><tbody>';
+    for (var i = 0; i < chats.length; i++) {
+      var chat = chats[i] || {};
+      var bots = Array.isArray(chat.bots) ? chat.bots : [];
+      var members = Array.isArray(chat.members) ? chat.members : [];
+      html += "<tr>";
+      html += "<td>" + escapeHtml(chat.name || "(未命名)") + "</td>";
+      html += "<td><code>" + escapeHtml(chat.chat_id || "") + "</code></td>";
+      html += "<td>" + bots.length + "</td>";
+      html += "<td>" + members.length + "</td>";
+      html += "<td>" + chatReferenceCount(chat.chat_id) + " 条规则</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table>";
+    var errors = state.roster.errors || [];
+    if (errors.length) {
+      html += '<div class="msg err small">部分群/接口失败：';
+      for (var e = 0; e < errors.length; e++) {
+        html += (e ? "；" : "") + escapeHtml((errors[e].chat_id || "") + " " + (errors[e].message || ""));
+      }
+      html += "</div>";
+    }
+    rosterChatsEl.innerHTML = html;
+  }
+
+  function findLoginByOpenId(logins, openId) {
+    if (!logins || typeof logins !== "object" || Array.isArray(logins)) return null;
+    var keys = Object.keys(logins);
+    for (var i = 0; i < keys.length; i++) {
+      var entry = logins[keys[i]];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      var f = entry.feishu;
+      var id = typeof f === "string" ? f : (f && typeof f === "object" ? f.id : "");
+      if (id && id === openId) return { key: keys[i], entry: entry };
+    }
+    return null;
+  }
+
+  function rosterKeyInputHtml(openId, name, oldKey, keyValue) {
+    return '<input type="text" class="mini-input" data-field="roster-key" data-open-id="' + escapeHtml(openId || "")
+      + '" data-name="' + escapeHtml(name || "") + '" data-old-key="' + escapeHtml(oldKey || "")
+      + '" value="' + escapeHtml(keyValue || "") + '" placeholder="不绑定">';
+  }
+
+  function renderRosterPeople() {
+    if (!rosterPeopleEl) return;
+    if (!state.rosterLoaded) {
+      rosterPeopleEl.innerHTML = '<span class="empty">加载配置后自动拉取…</span>';
+      return;
+    }
+    if (state.rosterError) {
+      rosterPeopleEl.innerHTML = '<div class="msg err">' + escapeHtml(state.rosterError) + "</div>";
+      return;
+    }
+    var people = state.roster.people || [];
+    var chats = state.roster.chats || [];
+    var chatNames = {};
+    for (var ci = 0; ci < chats.length; ci++) {
+      if (chats[ci] && chats[ci].chat_id) chatNames[chats[ci].chat_id] = chats[ci].name || chats[ci].chat_id;
+    }
+    var mentions = state.model && state.model.mentions;
+    var logins = mentions && typeof mentions.logins === "object" && !Array.isArray(mentions.logins) ? mentions.logins : {};
+    var boundKeys = {};
+    var personBindings = {};
+    for (var p = 0; p < people.length; p++) {
+      var person = people[p] || {};
+      var binding = findLoginByOpenId(logins, person.open_id);
+      if (binding) {
+        personBindings[person.open_id] = binding.key;
+        boundKeys[binding.key] = true;
+      }
+    }
+    var html = '<table><thead><tr><th>名称</th><th>类型</th><th>open_id</th><th>所在群</th><th>@ 用的键</th><th>操作</th></tr></thead><tbody>';
+    var rowCount = 0;
+    for (var i = 0; i < people.length; i++) {
+      var pr = people[i] || {};
+      var chatList = [];
+      var ids = Array.isArray(pr.chats) ? pr.chats : [];
+      for (var c = 0; c < ids.length; c++) chatList.push(chatNames[ids[c]] || ids[c]);
+      var key = personBindings[pr.open_id] || "";
+      var kindLabel = pr.kind === "bot" ? "机器人" : "人";
+      html += "<tr>";
+      html += "<td>" + escapeHtml(pr.name || pr.open_id) + "</td>";
+      html += "<td>" + kindLabel + "</td>";
+      html += "<td><code>" + escapeHtml(pr.open_id) + "</code></td>";
+      html += "<td>" + escapeHtml(chatList.join("、") || "不在任何群") + "</td>";
+      html += "<td>" + rosterKeyInputHtml(pr.open_id, pr.name || "", key, key) + "</td>";
+      html += "<td>" + (key
+        ? '<button type="button" class="secondary small danger" data-action="unbind-login" data-key="' + escapeHtml(key) + '">取消绑定</button>'
+        : "—") + "</td>";
+      html += "</tr>";
+      rowCount += 1;
+    }
+    var loginKeysList = Object.keys(logins);
+    for (var k = 0; k < loginKeysList.length; k++) {
+      var lk = loginKeysList[k];
+      if (boundKeys[lk]) continue;
+      var entry = logins[lk] && typeof logins[lk] === "object" ? logins[lk] : {};
+      var f = entry.feishu;
+      var openId = typeof f === "string" ? f : (f && typeof f === "object" && typeof f.id === "string" ? f.id : "");
+      var name = typeof f === "object" && f && typeof f.name === "string" && f.name ? f.name : lk;
+      var matched = null;
+      if (openId) {
+        for (var pp = 0; pp < people.length; pp++) {
+          if (people[pp] && people[pp].open_id === openId) { matched = people[pp]; break; }
+        }
+      }
+      var extraChats = "不在任何群";
+      if (matched) {
+        var mIds = Array.isArray(matched.chats) ? matched.chats : [];
+        var mNames = [];
+        for (var mc = 0; mc < mIds.length; mc++) mNames.push(chatNames[mIds[mc]] || mIds[mc]);
+        extraChats = mNames.join("、") || "不在任何群";
+      }
+      html += "<tr>";
+      html += "<td>" + escapeHtml(name) + "</td>";
+      html += "<td>—</td>";
+      html += "<td><code>" + escapeHtml(openId || "—") + "</code></td>";
+      html += "<td>" + escapeHtml(extraChats) + "</td>";
+      html += "<td>" + rosterKeyInputHtml(openId, name, lk, lk) + "</td>";
+      html += '<td><button type="button" class="secondary small danger" data-action="unbind-login" data-key="' + escapeHtml(lk) + '">取消绑定</button></td>';
+      html += "</tr>";
+      rowCount += 1;
+    }
+    html += "</tbody></table>";
+    if (rowCount === 0) html = '<span class="empty">名册为空（暂无机器人与群成员）。</span>';
+    rosterPeopleEl.innerHTML = html;
+  }
+
+  function defaultFeishuEntries() {
+    var mentions = state.model && state.model.mentions;
+    var def = mentions && mentions.default;
+    if (!def || typeof def !== "object" || Array.isArray(def)) return [];
+    var f = def.feishu;
+    if (f === undefined) return [];
+    var raw = Array.isArray(f) ? f : [f];
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var item = raw[i];
+      if (typeof item === "string" && item.trim()) out.push({ id: item.trim(), name: item.trim() });
+      else if (item && typeof item === "object" && typeof item.id === "string") {
+        out.push({ id: item.id, name: typeof item.name === "string" && item.name ? item.name : item.id });
+      }
+    }
+    return out;
+  }
+
+  function renderDefaultMentions() {
+    if (!defaultMentionsEl) return;
+    var entries = defaultFeishuEntries();
+    var html = "";
+    if (!entries.length) html += '<div class="empty">未设置 mentions.default.feishu（空 = 不设 default 键）。</div>';
+    for (var i = 0; i < entries.length; i++) {
+      html += '<div class="row" data-default-index="' + i + '" style="margin:6px 0;">';
+      html += '<input type="text" class="mini-input" data-field="default-id" data-default-index="' + i + '" value="' + escapeHtml(entries[i].id) + '" placeholder="ou_…">';
+      html += '<input type="text" class="mini-input" data-field="default-name" data-default-index="' + i + '" value="' + escapeHtml(entries[i].name || "") + '" placeholder="名称">';
+      html += '<button type="button" class="secondary small danger" data-action="remove-default" data-default-index="' + i + '">删除</button>';
+      html += "</div>";
+    }
+    var people = state.roster && Array.isArray(state.roster.people) ? state.roster.people : [];
+    html += '<div class="row" style="margin-top:8px;">';
+    html += '<select id="default-pick"><option value="">从花名册选择…</option>';
+    for (var p = 0; p < people.length; p++) {
+      var person = people[p] || {};
+      html += '<option value="' + escapeHtml(person.open_id || "") + '" data-name="' + escapeHtml(person.name || "") + '">'
+        + escapeHtml((person.name || person.open_id) + " · " + (person.kind === "bot" ? "机器人" : "人")) + "</option>";
+    }
+    html += "</select>";
+    html += '<input type="text" class="mini-input" id="default-new-id" placeholder="open_id（ou_…）">';
+    html += '<input type="text" class="mini-input" id="default-new-name" placeholder="名称">';
+    html += '<button type="button" class="secondary small" data-action="add-default">添加回落</button>';
+    html += "</div>";
+    defaultMentionsEl.innerHTML = html;
+  }
+
+  function renderRoster() {
+    renderRosterChats();
+    renderRosterPeople();
+    renderDefaultMentions();
+  }
+
+  function ensureMentions() {
+    if (!state.model) return null;
+    if (!state.model.mentions || typeof state.model.mentions !== "object" || Array.isArray(state.model.mentions)) {
+      state.model.mentions = {};
+    }
+    return state.model.mentions;
+  }
+
+  function ensureLogins() {
+    var mentions = ensureMentions();
+    if (!mentions) return null;
+    if (!mentions.logins || typeof mentions.logins !== "object" || Array.isArray(mentions.logins)) {
+      mentions.logins = {};
+    }
+    return mentions.logins;
+  }
+
+  function loadLabelsIfSingle(card) {
+    if (!card) return;
+    var repos = cardRepos(card);
+    if (repos.length !== 1) return;
+    var repo = repos[0];
+    if (typeof repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.indexOf("..") !== -1) return;
+    if (Object.prototype.hasOwnProperty.call(state.labels, repo)) return;
+    state.labels[repo] = null;
+    api("GET", "/api/github/labels?repo=" + encodeURIComponent(repo)).then(function (res) {
+      if (res.status === 200 && res.data && Array.isArray(res.data.labels)) {
+        state.labels[repo] = res.data.labels;
+        renderCards();
+      }
+    }).catch(function () { /* silent: fall back to manual input */ });
+  }
+
+  function migrateOpenState(oldKey, newKey) {
+    if (!oldKey || !newKey || oldKey === newKey) return;
+    if (state.openCards[oldKey]) {
+      state.openCards[newKey] = true;
+      delete state.openCards[oldKey];
+    }
+    var keys = Object.keys(state.openRules);
+    for (var i = 0; i < keys.length; i++) {
+      var rk = keys[i];
+      if (rk.indexOf(oldKey + "#") === 0) {
+        var suffix = rk.slice(oldKey.length + 1);
+        if (state.openRules[rk]) state.openRules[newKey + "#" + suffix] = true;
+        delete state.openRules[rk];
+      }
+    }
+  }
+
+  function clearRuleOpenState(card) {
+    var key = cardKeyOf(card);
+    var keys = Object.keys(state.openRules);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf(key + "#") === 0) delete state.openRules[keys[i]];
+    }
+  }
+
+  function ensureFilters(rule) {
+    if (!rule.match || typeof rule.match !== "object") rule.match = {};
+    if (!rule.match.filters || typeof rule.match.filters !== "object" || Array.isArray(rule.match.filters)) {
+      rule.match.filters = {};
+    }
+    return rule.match.filters;
+  }
+
+  function cleanupFilters(rule) {
+    if (rule && rule.match && rule.match.filters && typeof rule.match.filters === "object") {
+      if (Object.keys(rule.match.filters).length === 0) delete rule.match.filters;
+    }
+  }
+
+  function setFilterList(rule, key, raw) {
+    var list = parseList(raw);
+    if (!list.length) {
+      if (rule.match && rule.match.filters) delete rule.match.filters[key];
+      cleanupFilters(rule);
+      return;
+    }
+    ensureFilters(rule)[key] = list;
+  }
+
+  function stripEmptyFilters(model) {
+    if (!model || !Array.isArray(model.cards)) return;
+    for (var i = 0; i < model.cards.length; i++) {
+      var rules = Array.isArray(model.cards[i].rules) ? model.cards[i].rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        var rule = rules[r];
+        if (!rule || !rule.match || !rule.match.filters || typeof rule.match.filters !== "object") continue;
+        var filters = rule.match.filters;
+        var keys = Object.keys(filters);
+        for (var k = 0; k < keys.length; k++) {
+          var key = keys[k];
+          var value = filters[key];
+          if (Array.isArray(value) && value.length === 0) delete filters[key];
+        }
+        cleanupFilters(rule);
+      }
+    }
   }
 
   function loadRepos() {
@@ -1307,6 +2192,7 @@
       renderFeishuStatus();
       setMsg(feishuMsg, "已验证并保存：App ID " + res.data.app_id + "（secret 尾号 " + res.data.secret_last4 + "）。", "ok");
       loadChats();
+      loadRoster();
     }).catch(function (err) {
       setMsg(feishuMsg, "保存失败：" + String(err), "err");
     });
@@ -1428,6 +2314,13 @@
     revisionsEl.innerHTML = html;
   }
 
+  function applyLoadedConfig(config) {
+    state.model = Model.configToCards(config);
+    normalizeMentions();
+    var cards = state.model.cards || [];
+    for (var i = 0; i < cards.length; i++) loadLabelsIfSingle(cards[i]);
+  }
+
   function loadRevision(id) {
     setMsg(revMsg, "加载版本 #" + id + "…", "");
     api("GET", "/api/revisions/" + encodeURIComponent(id)).then(function (res) {
@@ -1436,7 +2329,7 @@
         return;
       }
       state.config = res.data.config;
-      state.model = Model.routesToCards(res.data.config);
+      applyLoadedConfig(res.data.config);
       renderCards();
       renderRepoList();
       renderAdvancedJson();
@@ -1459,7 +2352,7 @@
       state.config = res.data.config;
       state.source = res.data.source;
       state.updatedAt = res.data.updated_at;
-      state.model = Model.routesToCards(res.data.config);
+      applyLoadedConfig(res.data.config);
       setMsg(authMsg, "加载成功。", "ok");
       renderMeta(res.data.source, res.data.updated_at);
       renderAdvancedJson();
@@ -1469,6 +2362,7 @@
       refreshGithubStatus();
       refreshFeishuStatus();
       loadChats();
+      loadRoster();
     }).catch(function (err) {
       setMsg(authMsg, "加载失败：" + String(err), "err");
     });
@@ -1482,6 +2376,7 @@
       setMsg(saveMsg, "还没有加载配置。", "err");
       return;
     }
+    stripEmptyFilters(state.model);
     var errors = Model.validateCards(state.model);
     if (errors.length) {
       setMsg(saveMsg, "保存前检查失败：\n" + errors.join("\n"), "err");
@@ -1491,12 +2386,12 @@
     if (missing.length) {
       setMsg(
         saveMsg,
-        "以下指定的 GitHub 登录名不在 config.mentions.logins 里（请在高级 JSON 补充 mentions.logins）：\n" + missing.join(", "),
+        "以下指定的 GitHub 登录名不在 config.mentions.logins 里（请在「飞书接入 → 花名册」绑定 @ 键，或在高级 JSON 补 mentions.logins）：\n" + missing.join(", "),
         "err",
       );
       return;
     }
-    var config = Model.cardsToRoutes(state.model);
+    var config = Model.cardsToConfig(state.model);
     var body = { config: config };
     var note = noteInput.value.trim();
     if (note) body.note = note;
@@ -1544,20 +2439,60 @@
     if (!state.model) return;
     var cards = state.model.cards;
     for (var i = 0; i < cards.length; i++) {
-      if (cards[i].repo === repo) return;
+      if (cardRepos(cards[i]).indexOf(repo) !== -1) return;
     }
-    cards.push(Model.defaultCard(repo));
+    var card = { repos: [repo], title: repo, rules: [] };
+    cards.push(card);
+    state.openCards[cardKeyOf(card)] = true;
     renderCards();
     renderRepoList();
-    setMsg(cardMsg, "已添加仓库 " + repo + " 的卡片（尚未保存）。", "ok");
+    setMsg(cardMsg, "已添加仓库 " + repo + " 的卡片（空卡片：点「添加规则」选择预设；尚未保存）。", "ok");
   }
 
-  function removeCardByRepo(repo) {
+  function removeRepo(repo) {
     if (!state.model) return;
-    state.model.cards = state.model.cards.filter(function (c) { return c.repo !== repo; });
+    var cards = state.model.cards || [];
+    for (var i = 0; i < cards.length; i++) {
+      var repos = cardRepos(cards[i]);
+      var idx = repos.indexOf(repo);
+      if (idx === -1) continue;
+      var oldKey = cardKeyOf(cards[i]);
+      repos.splice(idx, 1);
+      cards[i].repos = repos;
+      cards[i].title = repos.length === 1 ? repos[0] : "多仓共用：" + repos.join(" / ");
+      var rules = Array.isArray(cards[i].rules) ? cards[i].rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        if (!rules[r].match || typeof rules[r].match !== "object") rules[r].match = {};
+        rules[r].match.repo = repos.slice();
+      }
+      if (repos.length === 0) {
+        delete state.openCards[oldKey];
+        cards.splice(i, 1);
+      } else {
+        migrateOpenState(oldKey, cardKeyOf(cards[i]));
+      }
+      break;
+    }
     renderCards();
     renderRepoList();
-    setMsg(cardMsg, "已取消订阅 " + repo + "（尚未保存）。", "");
+    setMsg(cardMsg, "已移出仓库 " + repo + "（尚未保存）。", "");
+  }
+
+  function ruleFromTarget(t) {
+    var cardInfo = closestData(t, "data-card-index");
+    if (!cardInfo || !state.model) return null;
+    var card = state.model.cards[Number(cardInfo.value)];
+    if (!card) return null;
+    var ruleInfo = closestData(t, "data-rule-index");
+    var rule = ruleInfo && Array.isArray(card.rules) ? card.rules[Number(ruleInfo.value)] : null;
+    return { card: card, cardIndex: Number(cardInfo.value), rule: rule, ruleIndex: ruleInfo ? Number(ruleInfo.value) : -1 };
+  }
+
+  function cardFromTarget(t) {
+    var cardInfo = closestData(t, "data-card-index");
+    if (!cardInfo || !state.model) return null;
+    var card = state.model.cards[Number(cardInfo.value)];
+    return card ? { card: card, cardIndex: Number(cardInfo.value) } : null;
   }
 
   reposEl.addEventListener("change", function (ev) {
@@ -1566,78 +2501,169 @@
     var repo = t.getAttribute("data-repo-check");
     if (!repo) return;
     if (t.checked) addCard(repo);
-    else removeCardByRepo(repo);
+    else removeRepo(repo);
   });
+
+  cardsEl.addEventListener("toggle", function (ev) {
+    var t = ev.target;
+    if (!t || !t.tagName || String(t.tagName).toLowerCase() !== "details") return;
+    if (t.hasAttribute("data-rule-index")) {
+      var ci = Number(t.getAttribute("data-card-index"));
+      var card = state.model && state.model.cards ? state.model.cards[ci] : null;
+      if (!card) return;
+      var rk = cardKeyOf(card) + "#" + t.getAttribute("data-rule-index");
+      if (t.open) state.openRules[rk] = true; else delete state.openRules[rk];
+    } else if (t.hasAttribute("data-card-key")) {
+      var key = t.getAttribute("data-card-key");
+      if (t.open) state.openCards[key] = true; else delete state.openCards[key];
+    }
+  }, true);
 
   cardsEl.addEventListener("click", function (ev) {
     var t = ev.target;
     var actionInfo = closestData(t, "data-action");
     if (!actionInfo) return;
     var action = actionInfo.value;
-    var cardInfo = closestData(t, "data-card-index");
-    if (!cardInfo) return;
-    var index = Number(cardInfo.value);
-    if (!state.model || !state.model.cards[index]) return;
-    var card = state.model.cards[index];
+    var found = cardFromTarget(t);
+    if (!found) return;
+    var card = found.card;
+    var ci = found.cardIndex;
+    var ruleInfo = closestData(t, "data-rule-index");
+    var rule = ruleInfo && Array.isArray(card.rules) ? card.rules[Number(ruleInfo.value)] : null;
 
     if (action === "apply-all") {
-      Model.applyToAll(state.model, index);
+      Model.applyToAll(state.model, ci);
       renderCards();
-      setMsg(cardMsg, "已把该卡片的通知类型 / 通知渠道 / @人 设置应用到全部卡片（尚未保存）。", "ok");
+      setMsg(cardMsg, "已把该卡片第一条规则的渠道与 @人 设置应用到其它所有卡片（尚未保存）。", "ok");
     } else if (action === "remove-card") {
-      state.model.cards.splice(index, 1);
+      var removedTitle = cardTitle(card);
+      state.model.cards.splice(ci, 1);
+      clearRuleOpenState(card);
+      delete state.openCards[cardKeyOf(card)];
       renderCards();
       renderRepoList();
-      setMsg(cardMsg, "已取消订阅 " + card.repo + "（尚未保存）。", "");
-    } else if (action === "add-channel") {
-      if (!Array.isArray(card.channels)) card.channels = [];
-      card.channels.push({ type: "feishu", target: "" });
+      setMsg(cardMsg, "已取消订阅 " + removedTitle + "（尚未保存）。", "");
+    } else if (action === "add-rule") {
+      var sel = cardsEl.querySelector('select[data-field="preset-select"][data-card-index="' + ci + '"]');
+      var preset = sel ? sel.value : "pr";
+      if (!Array.isArray(card.rules)) card.rules = [];
+      var newR = Model.newRule(preset, cardRepos(card), []);
+      card.rules.push(newR);
+      state.openCards[cardKeyOf(card)] = true;
+      state.openRules[cardKeyOf(card) + "#" + (card.rules.length - 1)] = true;
       renderCards();
-    } else if (action === "remove-channel") {
-      var ciInfo = closestData(t, "data-channel-index");
-      if (!ciInfo) return;
-      var ci = Number(ciInfo.value);
-      if (Array.isArray(card.channels) && ci >= 0 && ci < card.channels.length) {
-        card.channels.splice(ci, 1);
+      setMsg(cardMsg, "已添加一条「" + (Model.PRESETS[preset] ? Model.PRESETS[preset].label : preset) + "」规则（尚未保存）。", "");
+    } else if (action === "delete-rule" && rule) {
+      var ri = Number(ruleInfo.value);
+      card.rules.splice(ri, 1);
+      clearRuleOpenState(card);
+      renderCards();
+      setMsg(cardMsg, "已删除规则（尚未保存）。", "");
+    } else if (action === "add-channel" && rule) {
+      if (!Array.isArray(rule.channels)) rule.channels = [];
+      rule.channels.push({ type: "feishu", target: "" });
+      renderCards();
+    } else if (action === "remove-channel" && rule) {
+      var chInfo = closestData(t, "data-channel-index");
+      if (!chInfo) return;
+      var chi = Number(chInfo.value);
+      if (Array.isArray(rule.channels) && chi >= 0 && chi < rule.channels.length) {
+        rule.channels.splice(chi, 1);
         renderCards();
       }
+    } else if (action === "remove-event" && rule) {
+      var evName = actionInfo.el.getAttribute("data-event");
+      if (!rule.match || typeof rule.match !== "object") rule.match = {};
+      if (Array.isArray(rule.match.event)) {
+        rule.match.event = rule.match.event.filter(function (e) { return e !== evName; });
+      }
+      renderCards();
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
+    } else if (action === "remove-mention-spec" && rule) {
+      var spec = actionInfo.el.getAttribute("data-spec");
+      if (Array.isArray(rule.mention)) {
+        rule.mention = rule.mention.filter(function (s) { return indexOfSpec([s], spec) === -1; });
+      }
+      renderCards();
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
     }
   });
 
   cardsEl.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t || !t.getAttribute) return;
-    var cardInfo = closestData(t, "data-card-index");
-    if (!cardInfo) return;
-    var card = state.model && state.model.cards[Number(cardInfo.value)];
-    if (!card) return;
     var field = t.getAttribute("data-field");
-    if (field === "type") {
-      var type = t.getAttribute("data-type");
-      if (!card.types) card.types = {};
-      card.types[type] = !!t.checked;
+    if (!field) return;
+    var found = ruleFromTarget(t);
+    if (!found) return;
+    var card = found.card;
+    var rule = found.rule;
+
+    if (field === "card-repos") {
+      var oldKey = cardKeyOf(card);
+      var newRepos = parseList(t.value);
+      card.repos = newRepos;
+      card.title = newRepos.length === 1 ? newRepos[0] : "多仓共用：" + newRepos.join(" / ");
+      var rules = Array.isArray(card.rules) ? card.rules : [];
+      for (var r = 0; r < rules.length; r++) {
+        if (!rules[r].match || typeof rules[r].match !== "object") rules[r].match = {};
+        rules[r].match.repo = newRepos.slice();
+      }
+      migrateOpenState(oldKey, cardKeyOf(card));
+      loadLabelsIfSingle(card);
       renderCards();
-      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
-    } else if (field === "mention-toggle") {
-      card.mentionEnabled = !!t.checked;
+      renderRepoList();
+      setMsg(cardMsg, "卡片仓库已修改（尚未保存）。", "");
+    } else if (field === "add-event" && rule) {
+      var evVal = String(t.value || "");
+      if (!evVal) return;
+      if (!rule.match || typeof rule.match !== "object") rule.match = {};
+      if (!Array.isArray(rule.match.event)) rule.match.event = [];
+      if (rule.match.event.indexOf(evVal) === -1) rule.match.event.push(evVal);
       renderCards();
-      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
-    } else if (field === "mention-keyword") {
-      setKeyword(card, t.getAttribute("data-spec"), !!t.checked);
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
+    } else if (field === "filter-draft" && rule) {
+      var val = String(t.value || "");
+      if (val === "true") ensureFilters(rule).draft = true;
+      else if (val === "false") ensureFilters(rule).draft = false;
+      else {
+        if (rule.match && rule.match.filters) delete rule.match.filters.draft;
+        cleanupFilters(rule);
+      }
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
+    } else if (field === "mention-enabled" && rule) {
+      if (t.checked) {
+        rule.mention = Array.isArray(rule.mention) ? rule.mention : [];
+      } else {
+        delete rule.mention;
+      }
       renderCards();
-      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
-    } else if (field === "channel-type") {
-      var ci = Number(t.getAttribute("data-channel-index"));
-      if (!Array.isArray(card.channels) || !card.channels[ci]) return;
-      card.channels[ci].type = t.value;
-      card.channels[ci].target = "";
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
+    } else if ((field === "mention-keyword" || field === "mention-login") && rule) {
+      var spec = t.getAttribute("data-spec");
+      var list = Array.isArray(rule.mention) ? rule.mention.slice() : [];
+      var idx = indexOfSpec(list, spec);
+      if (t.checked) {
+        if (idx === -1) list.push(spec);
+      } else if (idx !== -1) {
+        list.splice(idx, 1);
+      }
+      rule.mention = list;
       renderCards();
-      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
-    } else if (field === "channel-target") {
-      var cj = Number(t.getAttribute("data-channel-index"));
-      if (!Array.isArray(card.channels) || !card.channels[cj]) return;
-      card.channels[cj].target = String(t.value || "");
-      setMsg(cardMsg, "卡片已修改（尚未保存）。", "");
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
+    } else if (field === "channel-type" && rule) {
+      var ctypeIndex = Number(t.getAttribute("data-channel-index"));
+      if (!Array.isArray(rule.channels) || !rule.channels[ctypeIndex]) return;
+      rule.channels[ctypeIndex].type = t.value;
+      rule.channels[ctypeIndex].target = "";
+      renderCards();
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
+    } else if (field === "channel-target" && rule) {
+      var ctargetIndex = Number(t.getAttribute("data-channel-index"));
+      if (Array.isArray(rule.channels) && rule.channels[ctargetIndex]) {
+        rule.channels[ctargetIndex].target = String(t.value || "");
+      }
+      setMsg(cardMsg, "规则已修改（尚未保存）。", "");
     }
   });
 
@@ -1646,19 +2672,140 @@
     if (!t || !t.getAttribute) return;
     var field = t.getAttribute("data-field");
     if (!field) return;
-    var cardInfo = closestData(t, "data-card-index");
-    if (!cardInfo) return;
-    var card = state.model && state.model.cards[Number(cardInfo.value)];
-    if (!card) return;
-    if (field === "channel-target") {
+    var found = ruleFromTarget(t);
+    if (!found) return;
+    var card = found.card;
+    var rule = found.rule;
+    if (field === "rule-name" && rule) {
+      if (String(t.value || "").trim() === "") delete rule.name;
+      else rule.name = String(t.value);
+    } else if (field === "rule-action" && rule) {
+      if (!rule.match || typeof rule.match !== "object") rule.match = {};
+      rule.match.action = parseList(t.value);
+    } else if (field === "filter-conclusion" && rule) {
+      setFilterList(rule, "conclusion", t.value);
+    } else if (field === "filter-branch" && rule) {
+      setFilterList(rule, "branch", t.value);
+    } else if (field === "filter-reviewState" && rule) {
+      setFilterList(rule, "reviewState", t.value);
+    } else if (field === "filter-changedLabel" && rule) {
+      setFilterList(rule, "changedLabel", t.value);
+    } else if (field === "channel-target" && rule) {
       var ci = Number(t.getAttribute("data-channel-index"));
-      if (Array.isArray(card.channels) && card.channels[ci]) {
-        card.channels[ci].target = String(t.value || "");
+      if (Array.isArray(rule.channels) && rule.channels[ci]) {
+        rule.channels[ci].target = String(t.value || "");
       }
-    } else if (field === "mention-fixed") {
-      card.mentionSpecs = currentKeywords(card).concat(parseFixed(t.value));
     }
   });
+
+  var rosterHost = $("feishu-status") ? $("feishu-status").parentElement : null;
+
+  function bindRosterHost() {
+    if (!rosterHost) return;
+    rosterHost.addEventListener("change", function (ev) {
+      var t = ev.target;
+      if (!t || !t.getAttribute) return;
+      var field = t.getAttribute("data-field");
+      if (field === "roster-key") {
+        var oldKey = t.getAttribute("data-old-key") || "";
+        var newKey = String(t.value || "").trim();
+        var openId = t.getAttribute("data-open-id") || "";
+        var name = t.getAttribute("data-name") || "";
+        var logins = ensureLogins();
+        if (!logins) return;
+        if (newKey === oldKey) return;
+        if (newKey === "") {
+          if (oldKey) delete logins[oldKey];
+          renderCards();
+          renderRoster();
+          setMsg(rosterMsg, "已解除 @ 键绑定（尚未保存）。", "");
+          return;
+        }
+        if (logins[newKey] !== undefined && newKey !== oldKey) {
+          setMsg(rosterMsg, "键「" + newKey + "」已被占用，未覆盖。", "err");
+          renderRoster();
+          return;
+        }
+        var base = oldKey && logins[oldKey] && typeof logins[oldKey] === "object" && !Array.isArray(logins[oldKey])
+          ? JSON.parse(JSON.stringify(logins[oldKey]))
+          : {};
+        if (openId) {
+          base.feishu = { id: openId, name: name || rosterNameOf(openId) || openId };
+        }
+        logins[newKey] = base;
+        if (oldKey && oldKey !== newKey) delete logins[oldKey];
+        renderCards();
+        renderRoster();
+        setMsg(rosterMsg, "已把 @ 键设为「" + newKey + "」（尚未保存）。", "ok");
+      } else if (field === "default-pick") {
+        var opt = t.options && t.selectedIndex >= 0 ? t.options[t.selectedIndex] : null;
+        if (opt && opt.value) {
+          $("default-new-id").value = opt.value;
+          $("default-new-name").value = opt.getAttribute("data-name") || "";
+        }
+      } else if (field === "default-id" || field === "default-name") {
+        var idx = Number(t.getAttribute("data-default-index"));
+        var mentions = ensureMentions();
+        var def = mentions && mentions.default && typeof mentions.default === "object" ? mentions.default : null;
+        if (!def || !Array.isArray(def.feishu) || !def.feishu[idx]) return;
+        var entry = def.feishu[idx];
+        if (typeof entry === "string") entry = def.feishu[idx] = { id: entry, name: entry };
+        if (field === "default-id") entry.id = String(t.value || "").trim();
+        else entry.name = String(t.value || "");
+        setMsg(rosterMsg, "mentions.default 已修改（尚未保存）。", "");
+      }
+    });
+
+    rosterHost.addEventListener("click", function (ev) {
+      var t = ev.target;
+      var actionInfo = closestData(t, "data-action");
+      if (!actionInfo) return;
+      var action = actionInfo.value;
+      if (action === "unbind-login") {
+        var key = actionInfo.el.getAttribute("data-key");
+        var logins = ensureLogins();
+        if (!logins || !key) return;
+        delete logins[key];
+        renderCards();
+        renderRoster();
+        setMsg(rosterMsg, "已取消绑定「" + key + "」（尚未保存）。", "");
+      } else if (action === "remove-default") {
+        var idx = Number(actionInfo.el.getAttribute("data-default-index"));
+        var mentions = ensureMentions();
+        var def = mentions && mentions.default && typeof mentions.default === "object" ? mentions.default : null;
+        if (!def || !Array.isArray(def.feishu)) return;
+        def.feishu.splice(idx, 1);
+        if (def.feishu.length === 0) delete def.feishu;
+        if (Object.keys(def).length === 0) delete mentions.default;
+        renderRoster();
+        renderCards();
+        setMsg(rosterMsg, "已删除 mentions.default.feishu 条目（尚未保存）。", "");
+      } else if (action === "add-default") {
+        var idInput = $("default-new-id");
+        var nameInput = $("default-new-name");
+        var id = idInput ? String(idInput.value || "").trim() : "";
+        var name = nameInput ? String(nameInput.value || "").trim() : "";
+        if (!id) {
+          setMsg(rosterMsg, "请填写或从花名册选择 open_id。", "err");
+          return;
+        }
+        var m = ensureMentions();
+        if (!m) return;
+        if (!m.default || typeof m.default !== "object" || Array.isArray(m.default)) m.default = {};
+        var entries = defaultFeishuEntries();
+        var exists = false;
+        for (var e = 0; e < entries.length; e++) if (entries[e].id === id) exists = true;
+        if (!exists) entries.push({ id: id, name: name || rosterNameOf(id) || id });
+        m.default.feishu = entries;
+        renderRoster();
+        renderCards();
+        setMsg(rosterMsg, exists ? "该 open_id 已在 mentions.default.feishu 里。" : "已添加 @ 人回落条目（尚未保存）。", exists ? "err" : "ok");
+      }
+    });
+  }
+
+  // The roster tables live in the Feishu card; bind on that card element.
+  if (rosterHost) bindRosterHost();
 
   revisionsEl.addEventListener("click", function (ev) {
     var info = closestData(ev.target, "data-id");
@@ -1673,10 +2820,26 @@
   $("btn-gen-webhook").addEventListener("click", generateWebhookSecret);
   $("btn-save-webhook").addEventListener("click", saveWebhookSecret);
   $("btn-save-feishu").addEventListener("click", saveFeishuCredentials);
+  if ($("btn-reload-roster")) $("btn-reload-roster").addEventListener("click", loadRoster);
   $("btn-save-cards").addEventListener("click", saveCards);
   $("btn-save-json").addEventListener("click", saveAdvancedJson);
   $("btn-reload-json").addEventListener("click", loadConfig);
   $("btn-revisions").addEventListener("click", loadRevisions);
+  if ($("btn-expand-all")) {
+    $("btn-expand-all").addEventListener("click", function () {
+      if (!state.model) return;
+      var cards = state.model.cards || [];
+      for (var i = 0; i < cards.length; i++) state.openCards[cardKeyOf(cards[i])] = true;
+      renderCards();
+    });
+  }
+  if ($("btn-collapse-all")) {
+    $("btn-collapse-all").addEventListener("click", function () {
+      state.openCards = {};
+      state.openRules = {};
+      renderCards();
+    });
+  }
 
   webhookUrlInput.value = window.location.origin + "/gh";
   loadToken();

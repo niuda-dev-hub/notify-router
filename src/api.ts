@@ -18,6 +18,7 @@ import { getSetting, setSetting, setSettings, GITHUB_TOKEN_KEY, GITHUB_WEBHOOK_S
 import {
   GithubAuthError,
   checkGithubToken,
+  fetchGithubLabels,
   fetchGithubRepos,
   maskLast4,
   redactToken,
@@ -285,6 +286,152 @@ async function getFeishuChats(env: Env): Promise<Response> {
   }
 }
 
+const FEISHU_API_BASE = "https://open.feishu.cn/open-apis";
+
+async function fetchFeishuPaged(token: string, basePath: string, initialQuery: string): Promise<any[]> {
+  const items: any[] = [];
+  let pageToken = "";
+  for (let page = 0; page < 100; page++) {
+    let path = `${basePath}?${initialQuery}`;
+    if (pageToken) path += `&page_token=${encodeURIComponent(pageToken)}`;
+    const res = await fetch(FEISHU_API_BASE + path, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    let data: any;
+    try {
+      data = await res.json();
+    } catch {
+      throw new Error(`feishu request failed: HTTP ${res.status} (non-JSON response)`);
+    }
+    if (!res.ok || data?.code !== 0) {
+      throw new Error(
+        `feishu error: HTTP ${res.status} code=${data?.code ?? "?"} msg=${data?.msg ?? "?"}`,
+      );
+    }
+    const list = Array.isArray(data?.data?.items) ? data.data.items : [];
+    for (const item of list) items.push(item);
+    if (!data?.data?.has_more) break;
+    const next = typeof data?.data?.page_token === "string" ? data.data.page_token : "";
+    if (!next) break;
+    pageToken = next;
+  }
+  return items;
+}
+
+interface RosterPerson {
+  open_id: string;
+  name: string;
+  kind: "bot" | "user";
+  chats: string[];
+}
+
+async function getFeishuRoster(env: Env): Promise<Response> {
+  const creds = await resolveFeishuCredentials(env);
+  if (!creds) {
+    return json({ chats: [], people: [], errors: [], error: "feishu_app_not_configured" }, 200);
+  }
+  const { appId, appSecret } = creds;
+  try {
+    const token = await getTenantToken(appId, appSecret);
+    let chatItems: any[];
+    try {
+      chatItems = await fetchFeishuPaged(token, "/im/v1/chats", "page_size=100");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return json({ chats: [], people: [], errors: [], error: message }, 200);
+    }
+
+    const chats: Array<{ chat_id: string; name: string; bots: Array<{ open_id: string; name: string }>; members: Array<{ open_id: string; name: string }> }> = [];
+    const errors: Array<{ chat_id: string; message: string }> = [];
+    const peopleMap = new Map<string, RosterPerson>();
+    const addPerson = (openId: string, name: string, kind: "bot" | "user", chatId: string): void => {
+      const existing = peopleMap.get(openId);
+      if (!existing) {
+        peopleMap.set(openId, { open_id: openId, name, kind, chats: [chatId] });
+        return;
+      }
+      if (existing.kind !== "bot" && kind === "bot") {
+        existing.kind = "bot";
+        existing.name = name;
+      }
+      if (!existing.chats.includes(chatId)) existing.chats.push(chatId);
+    };
+
+    for (const item of chatItems) {
+      if (!item || typeof item.chat_id !== "string" || !item.chat_id.trim()) continue;
+      const chatId = item.chat_id;
+      const chatName = typeof item.name === "string" ? item.name : "";
+      const bots: Array<{ open_id: string; name: string }> = [];
+      const members: Array<{ open_id: string; name: string }> = [];
+
+      try {
+        const botItems = await fetchFeishuPaged(
+          token,
+          `/im/v1/chats/${encodeURIComponent(chatId)}/members/bots`,
+          "page_size=100",
+        );
+        for (const b of botItems) {
+          if (!b || typeof b.bot_id !== "string" || !b.bot_id.trim()) continue;
+          const entry = {
+            open_id: b.bot_id,
+            name: typeof b.bot_name === "string" ? b.bot_name : "",
+          };
+          bots.push(entry);
+          addPerson(entry.open_id, entry.name, "bot", chatId);
+        }
+      } catch (err) {
+        errors.push({ chat_id: chatId, message: err instanceof Error ? err.message : String(err) });
+      }
+
+      try {
+        const memberItems = await fetchFeishuPaged(
+          token,
+          `/im/v1/chats/${encodeURIComponent(chatId)}/members`,
+          "member_id_type=open_id&page_size=100",
+        );
+        for (const m of memberItems) {
+          if (!m || typeof m.member_id !== "string" || !m.member_id.trim()) continue;
+          const entry = {
+            open_id: m.member_id,
+            name: typeof m.name === "string" ? m.name : "",
+          };
+          members.push(entry);
+          addPerson(entry.open_id, entry.name, "user", chatId);
+        }
+      } catch (err) {
+        errors.push({ chat_id: chatId, message: err instanceof Error ? err.message : String(err) });
+      }
+
+      chats.push({ chat_id: chatId, name: chatName, bots, members });
+    }
+
+    return json({ chats, people: Array.from(peopleMap.values()), errors }, 200);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ chats: [], people: [], errors: [], error: message }, 200);
+  }
+}
+
+async function getGithubLabels(url: URL, env: Env): Promise<Response> {
+  const repo = (url.searchParams.get("repo") ?? "").trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.includes("..")) {
+    return json({ error: "invalid_repo" }, 400);
+  }
+  const token = await getSetting(env, GITHUB_TOKEN_KEY);
+  if (!token) return json({ error: "github_token_not_configured" }, 400);
+  try {
+    const labels = await fetchGithubLabels(token, repo);
+    return json({ repo, labels }, 200);
+  } catch (err) {
+    if (err instanceof GithubAuthError) {
+      return json({ error: "invalid_github_token", message: redactToken(err.message, token) }, 400);
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return json({ error: "github_unavailable", message: redactToken(message, token) }, 502);
+  }
+}
+
 async function putFeishuCredentials(request: Request, env: Env): Promise<Response> {
   let body: unknown;
   try {
@@ -372,8 +519,16 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     if (method === "GET") return getGithubRepos(env);
     return json({ error: "not_found" }, 404);
   }
+  if (path === "/api/github/labels") {
+    if (method === "GET") return getGithubLabels(url, env);
+    return json({ error: "not_found" }, 404);
+  }
   if (path === "/api/feishu/chats") {
     if (method === "GET") return getFeishuChats(env);
+    return json({ error: "not_found" }, 404);
+  }
+  if (path === "/api/feishu/roster") {
+    if (method === "GET") return getFeishuRoster(env);
     return json({ error: "not_found" }, 404);
   }
   if (path === "/api/feishu/credentials") {

@@ -63,7 +63,7 @@ interface GithubResponse {
   headers: Headers;
 }
 
-async function githubFetch(token: string, path: string, init: RequestInit = {}): Promise<GithubResponse> {
+export async function githubFetch(token: string, path: string, init: RequestInit = {}): Promise<GithubResponse> {
   const headers: Record<string, string> = {
     ...REQUEST_HEADERS,
     ...((init.headers as Record<string, string> | undefined) ?? {}),
@@ -154,4 +154,19 @@ export async function fetchGithubRepos(token: string): Promise<GithubRepoInfo[]>
   return Array.from(byName.values()).sort((a, b) =>
     a.full_name < b.full_name ? -1 : a.full_name > b.full_name ? 1 : 0,
   );
+}
+
+/** Load label names for one repository (/repos/{repo}/labels?per_page=100), deduped and sorted. */
+export async function fetchGithubLabels(token: string, repo: string): Promise<string[]> {
+  const response = await githubFetch(token, `/repos/${repo}/labels?per_page=100`);
+  if (!Array.isArray(response.data)) {
+    throw new GithubRequestError("GitHub /repos/{repo}/labels response is not an array");
+  }
+  const names = new Set<string>();
+  for (const entry of response.data) {
+    if (!entry || typeof entry !== "object") continue;
+    const name = (entry as { name?: unknown }).name;
+    if (typeof name === "string" && name.trim().length > 0) names.add(name);
+  }
+  return Array.from(names).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
