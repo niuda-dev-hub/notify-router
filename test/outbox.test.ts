@@ -102,8 +102,8 @@ describe("processDelivery", () => {
       last_error: null,
     });
     const stored = JSON.parse(rows[0].payload);
+    // PR author alice is also the event sender, so only reviewer bob is mentioned.
     expect(stored.mentions).toEqual([
-      { id: "ou_alice000000000000000000000000000", name: "alice" },
       { id: "ou_bob00000000000000000000000000000", name: "bob" },
     ]);
   });
