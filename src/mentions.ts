@@ -9,8 +9,10 @@
  *   }
  *
  * Rule shape: "mention": ["actor", "assignee", "reviewer", "author", "octocat"]
- * Unresolved logins (and empty resolutions) fall back to `mentions.default`
- * for that channel — a configured mention is never silently dropped.
+ * Logins equal to `payload.sender.login` (case-insensitive) are dropped so the
+ * event trigger is never mentioned. Unresolved logins and specs that expand to
+ * nobody fall back to `mentions.default`; a non-empty result fully dropped as
+ * the sender does not.
  */
 import type { ChannelType, MentionEntry } from "./types";
 
@@ -68,6 +70,17 @@ function dedupe<T>(items: T[]): T[] {
   return Array.from(new Set(items));
 }
 
+function dedupeEntries(entries: MentionEntry[]): MentionEntry[] {
+  const seen = new Set<string>();
+  const unique: MentionEntry[] = [];
+  for (const entry of entries) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    unique.push(entry);
+  }
+  return unique;
+}
+
 function normalizeValue(value: MentionValue | undefined, fallbackName?: string): MentionEntry[] {
   if (value == null) return [];
   const list = Array.isArray(value) ? value : [value];
@@ -97,9 +110,11 @@ function findLoginMapping(logins: MentionsConfig["logins"], login: string): Part
 /**
  * Resolve rule mention specs for one channel.
  * - Empty/absent specs → no mentions.
- * - Specs given: resolve every login through `mentions.logins`.
- * - Any unresolved login (or a spec that yields no logins, e.g. no assignee)
- *   adds the channel's `mentions.default` entries.
+ * - Logins equal to `payload.sender.login` (case-insensitive) are dropped,
+ *   including `actor` and fixed logins. If every expanded login was dropped,
+ *   return no mentions and do not fall back to `mentions.default`.
+ * - Specs that expand to no logins at all (e.g. no assignee), or remaining
+ *   logins with no mapping for the channel, add `mentions.default`.
  */
 export function resolveMentions(
   specs: string[] | undefined,
@@ -109,9 +124,19 @@ export function resolveMentions(
 ): MentionEntry[] {
   if (!specs || specs.length === 0) return [];
 
-  const logins = dedupe(specs.flatMap((spec) => extractLogins(spec, payload)));
+  const expanded = dedupe(specs.flatMap((spec) => extractLogins(spec, payload)));
+  if (expanded.length === 0) {
+    return dedupeEntries(normalizeValue(mentions?.default?.[channel]));
+  }
+
+  const senderLogin = str(payload?.sender?.login)?.toLowerCase();
+  const logins = senderLogin
+    ? expanded.filter((login) => login.toLowerCase() !== senderLogin)
+    : expanded;
+  if (logins.length === 0) return [];
+
   const resolved: MentionEntry[] = [];
-  let unresolved = logins.length === 0;
+  let unresolved = false;
 
   for (const login of logins) {
     const mapping = findLoginMapping(mentions?.logins, login);
@@ -127,12 +152,5 @@ export function resolveMentions(
     resolved.push(...normalizeValue(mentions?.default?.[channel]));
   }
 
-  const seen = new Set<string>();
-  const unique: MentionEntry[] = [];
-  for (const entry of resolved) {
-    if (seen.has(entry.id)) continue;
-    seen.add(entry.id);
-    unique.push(entry);
-  }
-  return unique;
+  return dedupeEntries(resolved);
 }

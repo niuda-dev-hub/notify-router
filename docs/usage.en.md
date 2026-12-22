@@ -353,6 +353,10 @@ Spec keywords are case-insensitive (`"Actor"` equals `"actor"`); fixed logins
 are used literally (trimmed). Expansion results are deduped in order of
 appearance.
 
+Any resolved login equal to `payload.sender.login` (case-insensitive) is
+dropped so the event trigger is not mentioned; if everything is dropped this
+way, `mentions.default` is NOT used.
+
 ### 4.2 `mentions.logins` mapping
 
 ```json
@@ -398,6 +402,10 @@ Fallback rules:
 
 - A rule with no `mention` (or an empty array) → **nobody is mentioned**, no
   fallback.
+- Any resolved login equal to `payload.sender.login` (case-insensitive) is
+  dropped (do not mention the trigger); if everything is dropped this way,
+  `mentions.default` is NOT used (intentionally mention nobody — distinct from
+  a spec that expands to no logins at all).
 - A rule with `mention`: if any of the following happens, that channel's
   `mentions.default` entries are appended to the result (anything already
   resolved is kept):

@@ -300,6 +300,8 @@ cron scheduled()（*/5 * * * *）
 
 规格关键字大小写不敏感（`"Actor"` 等同 `"actor"`）；固定 login 按字面（trim 后）使用。展开结果按出现顺序去重。
 
+解析结果里等于 `payload.sender.login`（大小写不敏感）的 login 会被丢弃（不 @ 触发人）；全部被丢弃时不回落 `mentions.default`。
+
 ### 4.2 `mentions.logins` 映射
 
 ```json
@@ -339,6 +341,7 @@ cron scheduled()（*/5 * * * *）
 回落规则：
 
 - 规则没写 `mention`（或为空数组）→ **不 @ 任何人**，不回落。
+- 解析结果里等于 `payload.sender.login` 的 login 会被丢弃（不 @ 触发人）；全部被丢弃时不回落 `mentions.default`（视为有意不 @ 人，与「规格展开不出任何 login」不同）。
 - 写了 `mention`，只要出现以下任一情况，就把该渠道的 `mentions.default` 追加到结果里（已解析出的照常保留）：
   - 某个 login 在 `mentions.logins` 里没有该渠道的映射；
   - 某个规格展开后一个人都没取到（例如 issue 没 assignee、PR 没 requested_reviewer）。
